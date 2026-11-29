@@ -1321,7 +1321,6 @@ class MovieController:
         if process is None or not isinstance(pipe, str):
             return
         try:
-            self._start_telemetry(pipe, process, source)
             from .source_quality import media_origin
             from urllib.parse import urlsplit
             origin = _origin_hint if _origin_hint is not None else media_origin(media_url)
@@ -1337,6 +1336,13 @@ class MovieController:
                 getattr(self, "_current_index", None), process,
             )
             quality = self.source_quality_trial_enabled() and origin is not None
+            # Telemetry shares the existing diagnostics/quality opt-in. In this
+            # phase there is no UI surface and no scheduling consumer, so when
+            # both are off the collector is not attached: no resident 1s sampler
+            # thread and no extra event pipe. If telemetry later becomes a
+            # standalone always-on base layer it will get its own config switch.
+            if diagnostic or quality:
+                self._start_telemetry(pipe, process, source)
             if not diagnostic and not quality:
                 return
             import json

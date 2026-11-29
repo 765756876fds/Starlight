@@ -76,16 +76,20 @@ def _safe_bitrate(value: Any) -> float | None:
     return num if num is not None and num > 0 else None
 
 
-def read_telemetry_sample(pipe_name: str, props=READ_PROPS, timeout: float = .3) -> dict[str, Any]:
+def read_telemetry_sample(pipe_name: str, props=READ_PROPS, timeout: float = .3):
     """One isolated, read-only IPC batch: get_property only, bounded deadline.
 
-    Does not acquire the controller's shared command lock. A missing/broken pipe
-    or partial response yields an empty dict; the monitor maps that to
-    ``unknown`` rather than a zero measurement. Windows named pipe only.
+    Does not acquire the controller's shared command lock.
+
+    Returns a ``dict`` only when at least one ``success`` response was received
+    (communication proven working; individual unsupported properties stay
+    ``None``). Returns ``None`` when the pipe is missing/broken, the deadline
+    elapses with no valid reply, or parsing fails — a non-empty dict alone is
+    NOT treated as a successful IPC round-trip. Windows named pipe only.
     """
     result: dict[str, Any] = {key: None for key in props}
     if os.name != "nt":
-        return result
+        return None
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -95,6 +99,7 @@ def read_telemetry_sample(pipe_name: str, props=READ_PROPS, timeout: float = .3)
                      ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p)
     peek.restype = wintypes.BOOL
     deadline = time.monotonic() + min(max(timeout, .01), .5)
+    got_success = 0
     try:
         with open(pipe_name, "r+b", buffering=0) as pipe:
             packet = b"".join((json.dumps({
@@ -106,16 +111,16 @@ def read_telemetry_sample(pipe_name: str, props=READ_PROPS, timeout: float = .3)
             while time.monotonic() < deadline and len(found) < len(props):
                 available = wintypes.DWORD()
                 if not peek(handle, None, 0, None, ctypes.byref(available), None):
-                    return result
+                    return None
                 if not available.value:
                     time.sleep(.005)
                     continue
                 chunk = pipe.read(min(available.value, 65536 - total))
                 if not chunk:
-                    return result
+                    return None
                 total += len(chunk)
                 if total >= 65536:
-                    return result
+                    return None
                 pending += chunk
                 while b"\n" in pending:
                     line, pending = pending.split(b"\n", 1)
@@ -125,14 +130,16 @@ def read_telemetry_sample(pipe_name: str, props=READ_PROPS, timeout: float = .3)
                         continue
                     request_id = message.get("request_id")
                     if type(request_id) is int and 1 <= request_id <= len(props):
-                        found[props[request_id - 1]] = (
-                            message.get("data") if message.get("error") == "success" else None
-                        )
+                        if message.get("error") == "success":
+                            found[props[request_id - 1]] = message.get("data")
+                            got_success += 1
+                        else:
+                            found[props[request_id - 1]] = None
         result.update(found)
     except (OSError, ValueError, TypeError):
         # Deliberately do not log anything that may carry pipe/media payloads.
-        return result
-    return result
+        return None
+    return result if got_success > 0 else None
 
 
 def derive_state(props: dict[str, Any], events: dict[str, Any]) -> str:
@@ -269,6 +276,10 @@ class TelemetryMonitor:
             self._job = None
             self._condition.notify_all()
         self._close_event_pipe()
+        # Drop the last healthy frame: after close the snapshot must report an
+        # unavailable idle session, not a stale playing/healthy record.
+        with self._lock:
+            self._snapshot = self._idle_snapshot()
 
     def snapshot(self) -> dict[str, Any]:
         """Non-blocking snapshot for the controller / diagnostics to read."""
@@ -365,33 +376,51 @@ class TelemetryMonitor:
                 elif name == "end-file":
                     reason = event.get("reason")
                     reason = reason if reason in END_REASONS else "unknown"
-                    self._events["end_file_reason"] = reason
-                    self._events["end_file_at"] = now
-        except OSError:
+                    # The old file has left: its file-loaded / restart evidence
+                    # must not keep qualifying a later title as playing. Reset
+                    # everything but this end-file observation until the next
+                    # file-loaded.
+                    self._events = {"end_file_reason": reason, "end_file_at": now}
+        except Exception:
+            # Any read/parse failure on the event pipe closes it; it is
+            # re-opened lazily on a later sample. Never leave a broken handle.
             self._close_event_pipe()
             self._event_source = "unavailable"
 
     def _pipe_available(self) -> int | None:
+        """Bytes readable on the event pipe, or ``None`` when it is broken.
+
+        A ``None`` return means the caller must close the pipe. We never fabricate
+        a non-zero readable byte count on failure or exception.
+        """
         try:
             import ctypes
             import msvcrt
+            from ctypes import wintypes
             fd = self._event_pipe.fileno()
             if not isinstance(fd, int):
-                return 1
-            handle = msvcrt.get_osfhandle(fd)
-            total = ctypes.c_ulong()
-            ok = ctypes.windll.kernel32.PeekNamedPipe(
-                handle, None, 0, None, ctypes.byref(total), None)
+                return None
+            handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            peek = kernel32.PeekNamedPipe
+            peek.argtypes = (wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                              ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+                              ctypes.c_void_p)
+            peek.restype = wintypes.BOOL
+            total = wintypes.DWORD()
+            ok = peek(handle, None, 0, None, ctypes.byref(total), None)
             if not ok:
                 return None
             return total.value
         except Exception:
-            return 1
+            return None
 
-    def _build_snapshot(self, props: dict[str, Any], now: float, job) -> dict[str, Any]:
+    def _build_snapshot(self, props, now: float, job) -> dict[str, Any]:
         pipe, generation, _current, tag, advertised, _on_snapshot = job
         events = dict(self._events)
-        state = derive_state(props, events) if props else "unknown"
+        reachable = props is not None
+        props = props or {}
+        state = derive_state(props, events) if reachable else "unknown"
 
         position = {
             "time_pos": number(props.get("time-pos")),
@@ -448,7 +477,7 @@ class TelemetryMonitor:
 
         return {
             "state": state,
-            "available": bool(props),
+            "available": reachable,
             "generation": generation,
             "source_tag": tag,
             "advertised": advertised,
@@ -515,17 +544,30 @@ class TelemetryMonitor:
                     if self._job is not job:
                         continue
                 snapshot = self._build_snapshot(props, now, job)
+                # Re-check ownership after the (possibly blocking) reader and
+                # snapshot construction: a session switch may have happened in
+                # between, so a stale old-generation snapshot must neither be
+                # published nor handed to a callback.
+                with self._condition:
+                    if self._closed or self._job is not job:
+                        continue
                 with self._lock:
                     self._snapshot = snapshot
                 if on_snapshot is not None:
                     try:
-                        on_snapshot(snapshot)
+                        with self._condition:
+                            still_owner = not self._closed and self._job is job
+                        if still_owner:
+                            on_snapshot(snapshot)
                     except Exception:
                         # Observer callback failure must not affect playback.
                         pass
                 if self._emit is not None:
                     try:
-                        self._emit(snapshot)
+                        with self._condition:
+                            still_owner = not self._closed and self._job is job
+                        if still_owner:
+                            self._emit(snapshot)
                     except Exception:
                         pass
                 with self._condition:

@@ -45,6 +45,13 @@ def test_eof_reached_is_ended():
     assert derive_state(props(**{"eof-reached": True}), ev()) == "ended"
 
 
+def test_end_file_outranks_stale_restart_evidence():
+    # An end-file means the old title left; a leftover restart must not
+    # qualify the gap after it as playing.
+    events = ev(end_file_reason="stop", playback_restart=1.0)
+    assert derive_state(props(), events) == "ended"
+
+
 def test_new_file_load_resets_ended():
     events = ev(file_loaded=1.0, end_file_reason="eof")
     assert derive_state(props(**{"idle-active": False}), events) != "ended"
@@ -185,11 +192,26 @@ def test_reader_batch_reads_success_and_missing_properties():
     assert all(command[0] == "get_property" for command in commands)
 
 
-def test_missing_pipe_is_bounded_and_unknown():
+def test_missing_pipe_returns_no_valid_response():
     start = time.monotonic()
     result = read_telemetry_sample(r"\\.\pipe\missing_telemetry_test_pipe", timeout=.2)
-    assert result and all(value is None for value in result.values())
+    # A missing/broken pipe yields None (no proven IPC round-trip), not a dict.
+    assert result is None
     assert time.monotonic() - start < 1
+
+
+def test_all_error_responses_yield_no_valid_response():
+    props_order = ["pause", "time-pos"]
+    payload = b"".join((json.dumps({
+        "request_id": i, "error": "property not found", "data": None,
+    }) + "\n").encode() for i in (1, 2))
+    pipe, kernel = fake_pipe(payload)
+    with patch("builtins.open", return_value=pipe), patch(
+            "ctypes.WinDLL", return_value=kernel), patch(
+            "msvcrt.get_osfhandle", return_value=123):
+        result = read_telemetry_sample("isolated", props=props_order, timeout=.04)
+    # No success reply -> communication is not proven working.
+    assert result is None
 
 
 # ---- monitor lifecycle / isolation ----------------------------------------
@@ -334,6 +356,69 @@ def test_on_snapshot_exception_does_not_escape():
         monitor._thread.join(1)
 
 
+def test_close_clears_snapshot_to_idle():
+    monitor = TelemetryMonitor(reader=fixed_reader(**{"time-pos": 1.0}), interval=.01)
+    monitor.start("pipe", 1, lambda: True)
+    wait_snapshot(monitor)
+    monitor.close()
+    monitor._thread.join(1)
+    snap = monitor.snapshot()
+    assert snap["available"] is False
+    assert snap["state"] == "unknown"
+    assert not monitor._thread.is_alive()
+
+
+def test_reader_none_marks_snapshot_unavailable():
+    monitor = TelemetryMonitor(reader=Mock(return_value=None), interval=.01)
+    monitor.start("pipe", 1, lambda: True)
+    try:
+        snap = wait_snapshot(monitor)
+        assert snap["available"] is False
+        assert snap["state"] == "unknown"
+    finally:
+        monitor.close()
+        monitor._thread.join(1)
+
+
+def test_old_session_reader_switch_does_not_publish_stale_snapshot():
+    # Regression: while the old session's reader is blocked, a new session
+    # replaces the job. The stale old-generation result must not be published
+    # or handed to a callback after the reader returns.
+    enter_old = threading.Event()
+    release_old = threading.Event()
+    old_return = props(**{"time-pos": 1.0, "core-idle": False})
+    new_return = props(**{"time-pos": 9.0, "core-idle": False})
+    published = []
+
+    def reader(pipe):
+        if pipe == "old":
+            enter_old.set()
+            release_old.wait(1.0)
+            return old_return
+        return new_return
+
+    def on_snapshot(snap):
+        published.append(snap["generation"])
+
+    monitor = TelemetryMonitor(reader=reader, interval=.01)
+    monitor.start("old", 1, lambda: True, on_snapshot=on_snapshot)
+    assert enter_old.wait(1.0)
+    monitor.start("new", 2, lambda: True, on_snapshot=on_snapshot)
+    release_old.set()
+    try:
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline and monitor.snapshot()["generation"] != 2:
+            time.sleep(.01)
+        snap = monitor.snapshot()
+        assert snap["generation"] == 2
+        assert snap["position"]["time_pos"] == 9.0
+        # The old generation snapshot was never published to the callback.
+        assert 1 not in published
+    finally:
+        monitor.close()
+        monitor._thread.join(1)
+
+
 def test_drop_increments_and_buffer_exhaustion_count():
     frames = [
         props(**{"decoder-frame-drop-count": 0, "frame-drop-count": 0,
@@ -424,3 +509,25 @@ def test_controller_closed_telemetry_releases_thread():
     monitor.close()
     monitor._thread.join(1)
     assert not monitor._thread.is_alive()
+
+
+def test_telemetry_not_attached_when_diagnostics_and_quality_off():
+    # Both opt-in switches off: no resident sampler thread / event pipe.
+    controller, process = make_controller()
+    controller._start_playback_diagnostics("local")
+    assert controller._telemetry is None
+    assert controller.playback_telemetry() is None
+
+
+def test_telemetry_attached_when_diagnostics_enabled():
+    controller, process = make_controller()
+    controller._config = Mock(get=Mock(return_value=True))
+    with patch("app.movie.playback_diagnostics.MoviePlaybackMonitor"):
+        controller._start_playback_diagnostics("local")
+    try:
+        assert controller._telemetry is not None
+        snap = wait_snapshot(controller._telemetry)
+        assert snap["generation"] == 1
+    finally:
+        controller._telemetry.close()
+        controller._telemetry._thread.join(1)
