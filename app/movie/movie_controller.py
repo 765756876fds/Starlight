@@ -203,6 +203,9 @@ class MovieController:
         self._ipc_fail_streak = 0
         self._mpv_start_ts = time.time()
         self._ipc_recover_triggered = False
+        # Read-only playback telemetry collector (phase 1); lazily created on
+        # session start. It never sends a player command or launches a second mpv.
+        self._telemetry = None
         self._subscribe()
         self._register_commands()
 
@@ -1267,6 +1270,47 @@ class MovieController:
                                          requested_at=requested_at)
         return True
 
+    def _start_telemetry(self, pipe, process, source=None, advertised=None):
+        """Attach the read-only telemetry collector to the accepted session.
+
+        Pure observation: no player command, no second mpv instance, no UI work.
+        Any collector failure is logged and isolated; playback is unaffected.
+        """
+        try:
+            import weakref
+            from .playback_telemetry import TelemetryMonitor
+            monitor = getattr(self, "_telemetry", None)
+            if monitor is None:
+                monitor = TelemetryMonitor(interval=1.0)
+            owner = weakref.ref(self)
+            generation = self._playback_gen
+            index = getattr(self, "_current_index", None)
+
+            def current():
+                controller = owner()
+                return (controller is not None
+                        and not getattr(controller, "_media_voice_closed", False)
+                        and controller._playback_gen == generation
+                        and getattr(controller, "_current_index", None) == index
+                        and getattr(controller.mpv, "_process", None) is process
+                        and process.poll() is None)
+
+            monitor.start(pipe, generation, current, source=source,
+                          advertised=advertised)
+            self._telemetry = monitor
+        except Exception as error:
+            logger.warning(f"[MovieTelemetry] unavailable type={type(error).__name__}")
+
+    def playback_telemetry(self):
+        """Non-blocking read-only snapshot for diagnostics / later recommendations."""
+        monitor = getattr(self, "_telemetry", None)
+        if monitor is None:
+            return None
+        try:
+            return monitor.snapshot()
+        except Exception:
+            return None
+
     def _start_playback_diagnostics(self, mode, source=None, *, media_url=None,
                                     requested_at=None, _origin_hint=None):
         """Explicit opt-in observer; no UI-thread IPC and no player commands."""
@@ -1277,6 +1321,7 @@ class MovieController:
         if process is None or not isinstance(pipe, str):
             return
         try:
+            self._start_telemetry(pipe, process, source)
             from .source_quality import media_origin
             from urllib.parse import urlsplit
             origin = _origin_hint if _origin_hint is not None else media_origin(media_url)
@@ -1355,6 +1400,9 @@ class MovieController:
         monitor = getattr(self, "_playback_monitor", None)
         if monitor is not None:
             monitor.interrupt(suspend=suspend)
+        telemetry = getattr(self, "_telemetry", None)
+        if telemetry is not None:
+            telemetry.interrupt(suspend=suspend)
 
     def source_quality_trial_enabled(self):
         if getattr(self, "_media_voice_closed", False):
@@ -2089,6 +2137,9 @@ class MovieController:
         monitor = getattr(self, "_playback_monitor", None)
         if monitor is not None:
             monitor.close()
+        telemetry = getattr(self, "_telemetry", None)
+        if telemetry is not None:
+            telemetry.close()
         worker = getattr(self, "_ownership_worker", None)
         if worker is not None and worker is not threading.current_thread() and worker.ident is not None:
             worker.join(.25)
