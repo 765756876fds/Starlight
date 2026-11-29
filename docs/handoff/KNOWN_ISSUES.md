@@ -20,13 +20,13 @@
 
 ## 游戏、语音、高级视觉
 
-- 游戏助手参考 Akari 等成熟软件，够用即可；不为“完整”扩大权限或改系统安全策略。
+- 游戏助手够用即可；不为“完整”扩大权限或改系统安全策略。
 - 语音以方便日常使用为主；复杂技能编排不是当前重点。
 - 高级科幻视觉在音乐、影视、语音等基础业务稳定后再推进。
 
 ## 工程与恢复
 
-- Lite/Full 构建路径仍有 `dist\staging` 与 `dist\Starlight` 不统一；仍依赖 LM Studio 的 `llama-server.exe` 复制。干净 Windows 恢复优先用私人备份中的 `third_party/llama`。
+- Lite/Full 构建路径仍有 `dist\staging` 与 `dist\Starlight` 不统一；语音识别推理服务进程仍需按备份目录恢复。干净 Windows 恢复优先用私人备份中的 `third_party/llama`。
 - `package-lock.json` 已评估可跟踪；若 `npm ci` 因 lock/package 不一致失败，再用 `npm install`，不要把旧 `node_modules` 直接复制到新机。
 - B5 遗留 `test_voice_adversarial` 历史失败只作私人研究留档，不扩大修复范围。
 - Qt 原生堆 P1 尚无稳定最小复现；未定位前不宣称修复。

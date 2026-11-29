@@ -6,7 +6,7 @@
 - `requirements-lock.txt`：由当前项目 `.venv` 的 `pip freeze` 生成，**未为了生成清单升级环境**；它记录整个开发/运行环境的精确版本，包含测试、打包和可选工具。
 - `requirements.txt`：正式运行依赖的声明式清单（含 PySide6、requests、aiohttp、pydantic、mutagen、音频分析、ASR 采集、TTS、MPV 控制、videofetch 等）。
 - `requirements-dev.txt`：开发工具（当前只有 `ruff`）。
-- `requirements-optional.txt`：可选在线识曲 `shazamio`，普通启动不需要。
+- `requirements-optional.txt`：可选在线识曲依赖，普通启动不需要。
 - 测试依赖（如 `pytest`）和打包依赖（如 `PyInstaller`、`pyinstaller-hooks-contrib`）存在于完整锁文件，但**不属于应用运行时必需**；不要把它们打进最终用户运行包。
 
 恢复顺序：
@@ -27,6 +27,6 @@ py -3.11 -m venv .venv
 
 ## 外部运行组件
 
-- MPV、FFmpeg、llama、Node、Qwen3-ASR GGUF 不提交 Git；由用户私人恢复备份提供。
+- MPV、FFmpeg、llama、Node、本地语音识别模型 GGUF 不提交 Git；由用户私人恢复备份提供。
 - 当前版本和文件哈希见私人备份的 `04_必要模型与运行组件/versions.json` 与 `components_manifest.json`。
-- 干净 Windows 上没有 LM Studio 时，使用备份中的 `third_party/llama`，不要依赖安装包的 `llama-server.exe` 复制步骤。
+- 干净 Windows 上没有现成推理服务进程时，使用备份中的 `third_party/llama`，不要依赖安装包的 `llama-server.exe` 复制步骤。

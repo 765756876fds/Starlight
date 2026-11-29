@@ -67,7 +67,7 @@ python -m unittest tests.unit.test_asr_bootstrap_r2 tests.unit.test_path_migrati
 | mpv.exe | third_party/mpv/mpv.exe | 缺失 | mpv 官方发布版（待确认版本） |
 | llama-server (vulkan) | third_party/llama/vulkan/llama-server.exe | 缺失 | llama.cpp release（待确认版本） |
 | llama-server (cpu) | third_party/llama/cpu/llama-server.exe | 缺失 | llama.cpp release（待确认版本） |
-| Qwen3-ASR GGUF | models/*.gguf | 缺失 | HuggingFace（待确认文件名） |
+| 本地语音识别模型 GGUF | models/*.gguf | 缺失 | 模型镜像站（待确认文件名） |
 
 缺少这些资源时：
 - 音乐/电影播放：不可用（mpv 缺失）
@@ -84,7 +84,7 @@ python -m unittest tests.unit.test_asr_bootstrap_r2 tests.unit.test_path_migrati
 | 音乐数据库 | %LOCALAPPDATA%\Starlight\data\music.db | SQLite |
 | 播放历史 | %LOCALAPPDATA%\Starlight\data\player.db | SQLite |
 | 日志 | %LOCALAPPDATA%\Starlight\logs\ | 可丢弃 |
-| Qwen Key | %LOCALAPPDATA%\Starlight\tools\.qwen_key | 敏感，备份时注意 |
+| 在线合成服务密钥 | %LOCALAPPDATA%\Starlight\tools\ 下密钥文件 | 敏感，备份时注意 |
 | 模型 | %LOCALAPPDATA%\Starlight\models\ | 大文件，可重新下载 |
 
 重装系统前，把 %LOCALAPPDATA%\Starlight\ 整个备份。重装后恢复到相同位置即可。
