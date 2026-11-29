@@ -43,17 +43,17 @@ npm --prefix app/music/online/js_bridge ci
 
 从私人备份 `<私人备份根>/04_必要模型与运行组件/` 复制：
 
-- `models/`：两份 Qwen3-ASR GGUF（主模型 + mmproj）。
+- `models/`：两份本地语音识别模型 GGUF（主模型 + mmproj）。
 - `third_party/mpv/`、`third_party/node/`、`third_party/ffmpeg/`、`third_party/llama/`（保留 cpu 与 vulkan 两套后端及 DLL）。
 - `node_bridge/package-lock.json` 与 `package.json` 仅用于核对。
 
-MPV、FFmpeg、llama、Node、模型不进入 Git；干净 Windows 没有 LM Studio 时使用备份中的 `third_party/llama`，不要依赖安装包的 `llama-server.exe` 复制步骤。
+MPV、FFmpeg、llama、Node、模型不进入 Git；干净 Windows 上没有现成推理服务进程时，使用备份中的 `third_party/llama`，不要依赖安装包的 `llama-server.exe` 复制步骤。
 
 ## 6. 配置、数据库、音源
 
 私人备份中两个保险箱分别恢复：
 
-1. `<私人备份根>/03_API与私人凭据/凭据保险箱.vault`：完整 `settings.yaml`、`.qwen_key`、旧 `软件API`（仅备查）。
+1. `<私人备份根>/03_API与私人凭据/凭据保险箱.vault`：完整 `settings.yaml`、在线合成服务密钥文件、旧 `软件API`（仅备查）。
 2. `<私人备份根>/01_个人配置与数据库/个人数据保险箱.vault`：数据库、播放历史、续播位置、个性化配置、旧安装库。
 
 用备份中的 `解锁凭据保险箱.ps1`：
@@ -94,7 +94,7 @@ MPV、FFmpeg、llama、Node、模型不进入 Git；干净 Windows 没有 LM Stu
 - 麦克风：Windows 设置 → 隐私 → 麦克风，允许桌面应用。
 - 系统声音：WASAPI loopback，无需单独授权，但声卡/驱动要正常。
 - 游戏助手：需要 LoL 客户端；不要为了权限关闭 Defender/防火墙或改全局安全策略。
-- 第三方音源/影视源：可能需要重新登录或授权；本备份不携带明文 Cookie/Token；影视 token、Qwen key 从凭据保险箱恢复后按需重新授权。
+- 第三方音源/影视源：可能需要重新登录或授权；本备份不携带明文 Cookie/Token；影视 token、在线合成服务密钥从凭据保险箱恢复后按需重新授权。
 
 ## 9. 启动与最小检查
 
