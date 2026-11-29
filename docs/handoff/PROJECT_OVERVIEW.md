@@ -22,7 +22,7 @@
 
 星芒维持PySide6一体化Windows应用，以音乐、影视和既有游戏辅助提供轻量情境操作；不另造播放器或通用聊天系统。
 
-正式语义链为：**组合语义提取 → 实时播放器/页面/队列情境与动作决策 → 有界本地SQLite交互习惯 → 原CommandBus和控制器执行**。明确命令优先，执行前复核对象与代次；明确偏好和可追溯纠正高于弱观察。语义层不加载GGUF/LLM或新增常驻模型服务，已有Qwen3-ASR/VAD/TTS资源继续沿原链路。
+正式语义链为：**组合语义提取 → 实时播放器/页面/队列情境与动作决策 → 有界本地SQLite交互习惯 → 原CommandBus和控制器执行**。明确命令优先，执行前复核对象与代次；明确偏好和可追溯纠正高于弱观察。语义层不加载常驻模型服务，已有本地语音识别/VAD/TTS资源继续沿原链路。
 
 自然语义V1已工程验收；下一首结果观察已工程及实机关闭，区分选曲、接受和真实起播，不改变队列算法。[当前能力、证据与限制](PRODUCT_ROADMAP.md#当前项目状态与维护优先级2026-11-16)统一维护。下方为原架构快照，不因本次文档更新改动任何业务。
 
@@ -48,8 +48,8 @@ Starlight（星芒）是一个 Python + PySide6 桌面整合应用，整合本�
 - 播放器：MPV（外部进程 + IPC）
 - 数据库：SQLite（music.db / player.db）
 - LoL 接口：LCU（League Client）+ Live Client API（2999 端口）
-- ASR：Qwen3-ASR + llama-server（vulkan/cpu 双后端）
-- TTS：Edge TTS / Qwen TTS
+- ASR：本地语音识别模型 + llama-server（vulkan/cpu 双后端）
+- TTS：在线语音合成服务
 - 打包：PyInstaller onedir + Inno Setup
 
 ## 主要模块
@@ -72,7 +72,7 @@ Starlight（星芒）是一个 Python + PySide6 桌面整合应用，整合本�
   - data/movie/posters/（电影海报缓存）
   - models/（ASR 模型）
   - logs/
-  - tools/.qwen_key
+  - tools/ 下在线合成服务密钥文件
 
 源码模式：两者都在项目目录。
 
@@ -92,7 +92,7 @@ Starlight（星芒）是一个 Python + PySide6 桌面整合应用，整合本�
 
 ## 2026-11-05 娱乐中心增量结构
 
-- 保持5主TAB。MusicDiscovery是在线音乐子页的轻量目录入口，MusicFree能力元数据/分类/歌单统一经现有Node桥；CatalogResults保留部分失败，未建立第二套音源或播放队列。
+- 保持5主TAB。MusicDiscovery是在线音乐子页的轻量目录入口，兼容 JS 音源能力元数据/分类/歌单统一经现有Node桥；CatalogResults保留部分失败，未建立第二套音源或播放队列。
 - PlayQueue在既有列表旁维护稳定的入队条目标识；move_waiting在原锁下重排并重映射索引/历史，不重新生成随机序列，随机模式拒绝拖动。界面提交ID与revision，最终以控制器快照为准。
 - MovieHome复用现有电影控制器/历史/原生watch_later；MovieLibrary仅管理用户选择目录的文件名索引（data/movie/library.json），MovieDiscovery独立管理公开信息缓存（data/movie/public_ranks.json）。两者均位于现有USER_DATA_DIR，不把信息源当作播放源。
 - LatestTask是内容读取的单后台任务/最后待办助手，Qt排队回传；只忽略旧完成结果，不宣称取消已发HTTP，也不是第二套语音任务队列。
@@ -105,7 +105,7 @@ Starlight（星芒）是一个 Python + PySide6 桌面整合应用，整合本�
 - MovieHome仍在电影TAB内部：发现页为有限卡片预览，分类页为独立滚动网格；继续复用MovieLibrary、观看历史、原生watch_later。MovieDiscovery可按每类limit交付，底层保持完整缓存与部分失败语义，信息源不等于播放源。
 - MusicDiscovery仍在原在线子页：六区工作台+内部分类，按插件导出读取目录/详情，有限内存缓存；最近播放和我的歌单调用原MusicPanel入口。搜索结果用同一子页内QStackedWidget与首页分离，不新建播放系统。
 - discovery_cards.py为两模块共享的轻量预览轨道/虚拟网格和绘制组件，复用既有主题token和异步封面加载器；不新增外部框架、媒体数据库或任务队列。
-- MusicFree新增浏览操作只转接已存在的search/getArtistWorks/getAlbumInfo，保持原音频搜索和播放接口。播放、随机、插队优先、字幕、ASR/TTS及LoL未改。
+- 兼容音源新增浏览操作只转接已存在的search/getArtistWorks/getAlbumInfo，保持原音频搜索和播放接口。播放、随机、插队优先、字幕、ASR/TTS及LoL未改。
 - 完整本轮差异、测试及来源边界见 [首页体验验收](../音乐电影首页体验升级验收.md)。
 
 
