@@ -2512,6 +2512,129 @@ class MusicController:
             logger.error(f"[Music] play_online_resume error: {e}")
             return False
 
+    # ---- 起播失败自动回退（复用候选换源的 token / 代次守卫，不重写播放器）----
+
+    def _online_alternatives(self, track, alternatives):
+        """同录音等价备选：只换同一录音的不同音源，不含翻唱/伴奏/Live/异歌手。
+
+        显式 alternatives 优先；为空时回退最近搜索候选 _active_candidates，
+        仍经 equivalent_versions 的 same_recording 守卫过滤，不跨录音。
+        """
+        from .online.content_choices import equivalent_versions
+        pool = list(alternatives or ())
+        if not pool:
+            pool = list(self._active_candidates or ())
+        return list(equivalent_versions(track, pool))
+
+    def _probe_started(self, valid, *, timeout=1.6):
+        """后台探测是否实际起播：已解码出音频流且进度为数值。
+
+        不强制 URL 全等（在线流可能经重定向/切片）；只认 codec + time-pos。
+        valid 为存活回调，返回 False 即中止探测。
+        """
+        read = self.mpv.get_property
+        deadline = time.monotonic() + timeout
+        while valid() and time.monotonic() < deadline:
+            track = read("current-tracks/audio", timeout=.12)
+            pos = read("time-pos", timeout=.12)
+            if (isinstance(track, dict) and track.get("codec")
+                    and isinstance(pos, (int, float))):
+                return valid()
+            time.sleep(.04)
+        return False
+
+    def _spawn_online_failover(self, primary, alternatives, intent_ns, *,
+                               queue_context=None, expected_request=None):
+        """后台遍历同录音备选候选：首选起播失败后逐个重试。
+
+        - 复用 _candidate_switch_token：用户切歌/停止/新意图递增 token，在途尝试立即取消；
+        - equivalent_versions 守卫：只换同一录音的不同音源，不跨翻唱/伴奏/异版本；
+        - 每个候选 loadfile 后做起播确认（codec 出现 + 进度前进）；
+        - 全部候选失败 → 发 ONLINE_ERROR 明确反馈，不无限等待/重试；
+        - 全程置 _candidate_switching，抑制 idle 上升沿的自动切歌。
+        """
+        alts = self._online_alternatives(primary, alternatives)
+        if not alts:
+            return
+        self._candidate_switch_token += 1
+        my_token = self._candidate_switch_token
+        self._candidate_switching = True
+        gen_snapshot = self._candidate_generation
+
+        def alive():
+            return (my_token == self._candidate_switch_token
+                    and gen_snapshot == self._candidate_generation
+                    and not self._user_stopped)
+
+        def _run():
+            try:
+                for cand in alts:
+                    if not alive():
+                        return
+                    if not self._movie_permits_request(intent_ns):
+                        return
+                    ok = self.play_online(
+                        cand,
+                        _before_load=alive,
+                        _alternatives=alternatives,
+                        _intent_ns=intent_ns,
+                        _queue_context=queue_context,
+                        _expected_request=expected_request,
+                        _failover_inner=True)
+                    if not ok:
+                        continue
+                    if not alive():
+                        return
+                    if self._probe_started(alive, timeout=1.6):
+                        logger.info("[Music] 自动回退起播成功: %s",
+                                    getattr(cand, "title", ""))
+                        return
+                    try:
+                        self.mpv.stop()
+                    except Exception:
+                        pass
+                if alive():
+                    logger.info("[Music] 该歌所有同录音候选均无法起播")
+                    try:
+                        self.event_bus.publish(Event(
+                            event_type=ONLINE_ERROR,
+                            data={"message": "该歌所有音源均无法播放"},
+                            source="music"))
+                    except Exception:
+                        pass
+            finally:
+                if my_token == self._candidate_switch_token:
+                    self._candidate_switching = False
+
+        threading.Thread(target=_run, daemon=True,
+                         name="online-start-failover").start()
+
+    def _observe_online_start(self, primary, alternatives, intent_ns, *,
+                              queue_context=None, expected_request=None):
+        """后台短窗口观察首选是否实际起播；未起播则触发同录音备选回退。
+
+        前台播放路径不被阻塞：观察在 daemon 线程完成；首选正常起播时线程静默退出，
+        不增加前台等待。
+        """
+        if not self._online_alternatives(primary, alternatives):
+            return
+
+        def _alive():
+            return not self._user_stopped
+
+        def _run():
+            time.sleep(0.5)  # 给首包一点缓冲，避免慢首包被误判
+            if not _alive() or not self._movie_permits_request(intent_ns):
+                return
+            if self._probe_started(_alive, timeout=1.4):
+                return  # 首选已实际起播
+            self._spawn_online_failover(primary, alternatives, intent_ns,
+                                        queue_context=queue_context,
+                                        expected_request=expected_request)
+
+        threading.Thread(target=_run, daemon=True,
+                         name="online-start-observe").start()
+
     @staticmethod
     def _online_track(song):
         from .online.models import OnlineTrack
@@ -2557,7 +2680,8 @@ class MusicController:
 
     def play_online(self, track, _before_load=None, *, _on_loaded=None, _resolved=None,
                     _expected_request=None, _recommendation=False, _intent_ns=None,
-                    _alternatives=(), _queue_context=None, _single_context=False) -> bool:
+                    _alternatives=(), _queue_context=None, _single_context=False,
+                    _failover_inner=False) -> bool:
         """通过 online source 获取 URL 后用 mpv 直接播放。"""
         intent_ns = time.perf_counter_ns() if _intent_ns is None else _intent_ns
         if _single_context:
@@ -2679,6 +2803,13 @@ class MusicController:
                     _on_loaded()
                 record_collection(self, "loaded", "recommendation" if _recommendation else "direct_online")
                 logger.info("[Music] mpv loadfile ok")
+                # 起播失败自动回退：后台短窗口观察首选是否实际起播；未起播则由后台
+                # 线程遍历同录音备选。内部重试(_failover_inner)不再挂观察，避免递归。
+                if not _failover_inner:
+                    self._observe_online_start(
+                        track, _alternatives, intent_ns,
+                        queue_context=_queue_context,
+                        expected_request=_expected_request)
         except Exception as e:
             logger.info(f"[Music] mpv loadfile fail: {e}")
             return False
