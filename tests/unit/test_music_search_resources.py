@@ -77,6 +77,7 @@ def test_size_and_heat_orders_are_independent_and_preserve_playback_target():
     sizes = search_rows(groups, "size")
     assert [r.track for r in sizes] == [a, b, c, e, d]
     assert sizes[0].size_resource.source == "B" and sizes[0].tracks == [a, late]
-    assert resource_note(sizes[0], "size") == "最大 · 标注 8.0 MiB · 超高档"
-    assert resource_note(sizes[-1], "size") == "大小未知"
+    # 列表不再展示未经探测的声明大小/档名；声明参数仅留在悬停详情。
+    assert resource_note(sizes[0], "size") == ""
+    assert resource_note(sizes[-1], "size") == ""
     assert [r.track for r in search_rows(groups, "heat")] == [b, c, a, e, d]

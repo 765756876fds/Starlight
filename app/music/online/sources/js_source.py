@@ -624,6 +624,9 @@ class JSMusicSource(MusicSource):
                 dur = r.get("duration_seconds", r.get("duration", 0))
                 if type(dur) not in (int, float) or not 0 < dur <= (1 << 53) - 1:
                     dur = 0
+                elif dur > 10000:
+                    # 部分插件以毫秒返回时长，统一归一为秒（单曲时长不会超过 10000 秒）
+                    dur = round(dur / 1000, 3)
                 out.append(OnlineTrack(
                     source_name=r.get("source_name", self.name),
                     track_id=str(r.get("track_id") or extra.get("id") or extra.get("songmid")

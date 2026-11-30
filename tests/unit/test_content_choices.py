@@ -15,7 +15,7 @@ def song(source="A", **values):
 
 
 @pytest.mark.parametrize("change", [{"artist":"另一位"}, {"title":"星桥 Live"},
-    {"album":"另一张"}, {"duration_seconds":181}, {"album":""},
+    {"album":"另一张"}, {"duration_seconds":190},
     {"artist":"未知"}, {"duration_seconds":0}, {"duration_seconds":float("nan")},
     {"extra":{"_raw":{"version":"翻唱"}}}])
 def test_different_or_incomplete_recordings_stay_separate(change):

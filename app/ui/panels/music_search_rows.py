@@ -46,8 +46,6 @@ def search_rows(groups, mode):
 def resource_note(row, mode):
     if mode == "heat":
         return f"来源内 {row.play_count:,} 次" if row.play_count is not None else "热度未知"
-    resource = row.size_resource if mode == "size" else row.preferred_resource
-    text = resource.brief() if resource else ""
-    if text:
-        return ("最大 · " if mode == "size" and len(row.tracks) > 1 else "") + "标注 " + text
-    return "大小未知" if mode == "size" else ""
+    # 列表不展示未经探测的声明文件大小与音质档名；声明参数仅留在悬停详情，
+    # 播放音质以播放器实识别结果为准。
+    return ""

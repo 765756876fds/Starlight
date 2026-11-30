@@ -11,6 +11,11 @@ _ISRC = re.compile(r"[A-Z]{2}[A-Z0-9]{3}[0-9]{7}")
 _MBID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _DISPLAY_MARKS = re.compile(r"[–—,:!?。，！？：·]")
 _VARIANT_KEYS = ("version", "versionName", "subtitle", "versionType", "mixName")
+# 独立版本标记：Live/翻唱/伴奏/DJ/Remix/片段等不与录音室原唱合并
+_VERSION_MARKS = re.compile(
+    r"live|现场|演唱会|巡演|音乐会|remix|dj\s*版|伴奏|纯音乐|instrumental|翻唱|cover|"
+    r"片段|acoustic|jazz|钢琴版|吉他版|鼓谱|教程|编曲|变速|r\s*版|纯享|demo",
+    re.I)
 
 
 def raw_track(track):
@@ -45,8 +50,12 @@ def _identifiers(track):
 
 def _version(track):
     raw = raw_track(track)
-    return normalized(" · ".join(dict.fromkeys(raw[k].strip() for k in _VARIANT_KEYS
-                                              if isinstance(raw.get(k), str) and raw[k].strip())))
+    parts = [normalized(" · ".join(dict.fromkeys(raw[k].strip() for k in _VARIANT_KEYS
+                                                if isinstance(raw.get(k), str) and raw[k].strip())))]
+    marks = tuple(sorted({m.group(0).lower() for m in _VERSION_MARKS.finditer(search_text(track.title))}))
+    if marks:
+        parts.append(" ".join(marks))
+    return normalized(" · ".join(p for p in parts if p))
 
 
 def _display_key(text):
@@ -92,9 +101,11 @@ def _compatible(left, right):
     same_id, conflict = _id_evidence(left.identifiers, right.identifiers)
     if conflict:
         return False
-    if left.album and left.album == right.album and left.duration == right.duration:
-        return True
-    return same_id and abs(left.duration - right.duration) <= 2
+    # 跨源专辑名常带后缀/译名差异：一方专辑缺失不作冲突；双方都非空且不一致时，
+    # 需有共享标识证据才视为同录音，否则保持分开（证据不足不强合）。
+    if left.album and right.album and left.album != right.album and not same_id:
+        return False
+    return abs(left.duration - right.duration) <= 3
 
 
 def group_tracks(tracks):

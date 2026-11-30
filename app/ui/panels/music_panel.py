@@ -3266,6 +3266,22 @@ class MusicPanel(QWidget):
                 act_dl = menu.addAction("一键最佳下载")
                 act_dl.triggered.connect(lambda: self._on_download_song(song))
                 menu.addAction("自定义下载…").triggered.connect(lambda:self._custom_download(song))
+            alts = song.get("_download_alternatives") or ()
+            if len(alts) > 1:
+                def _show_candidates():
+                    lines = []
+                    for a in alts:
+                        if isinstance(a, dict):
+                            name, title, artist = a.get("source_name", ""), a.get("title", ""), a.get("artist", "")
+                            dur = a.get("duration_seconds") or 0
+                        else:
+                            name, title, artist = a.source_name, a.title, a.artist
+                            dur = getattr(a, "duration_seconds", 0) or 0
+                        lines.append(f"· {name}｜{title} - {artist}" + (f"（{dur:g}s）" if dur else ""))
+                    QMessageBox.information(
+                        self, "候选音源",
+                        f"同一录音共 {len(alts)} 个候选：\n\n" + "\n".join(lines))
+                menu.addAction(f"候选音源（{len(alts)}）").triggered.connect(_show_candidates)
         is_local = song.get("source_type", "local") == "local"
         if is_local:
             path = song.get("path") or ""

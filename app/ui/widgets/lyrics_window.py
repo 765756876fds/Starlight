@@ -386,6 +386,25 @@ class LyricsWindow(QWidget):
                 authorization_plugin=snapshot.get("authorization_plugin"),
             )
             result = mgr.get_lyric(track)
+            if not result:
+                # 当前播放源无词：从已确认同录音的等价备选候选互补取词。
+                # alternatives 经 same_recording 过滤，不会误用其他录音版本的时间轴。
+                alts = getattr(getattr(self._controller, "playback_quality", None),
+                               "alternatives", None) or ()
+                for alt in alts:
+                    if not hasattr(alt, "source_name"):
+                        continue
+                    if alt.source_name == track.source_name and str(alt.track_id) == str(track.track_id):
+                        continue
+                    try:
+                        alt_result = mgr.get_lyric(alt)
+                    except Exception:
+                        alt_result = None
+                    if alt_result:
+                        result = alt_result
+                        logger.info("lyric fallback: source=%s track=%s title=%s len=%d",
+                                    alt.source_name, alt.track_id, track.title, len(result))
+                        break
             logger.info("lyric fetch: source=%s track=%s title=%s extra_keys=%s len=%d",
                         track.source_name, track.track_id, track.title,
                         sorted((track.extra or {}).keys()), len(result or ""))

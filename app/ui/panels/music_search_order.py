@@ -12,6 +12,13 @@ _FORMATTING = re.compile(
 _HAN_TITLE = re.compile(r"[\u3400-\u9fff]{2,}")
 _TRAILING_NOTES = re.compile(r"(?:\s*(?:\([^()]+\)|\[[^\[\]]+\]|【[^】]+】))+$")
 _ARTIST_SEPARATOR = re.compile(r"\s+(?:&|/|feat\.?|ft\.?|featuring)\s+|[,、，；;]")
+# 补充源：翻唱/现场/海外素材，不抢占中文原唱搜索前排
+_SUPPLEMENT_SOURCES = ("bilibili", "audiomack")
+
+
+def _is_supplement(track) -> bool:
+    name = (track.source_name or "").lower()
+    return any(mark in name for mark in _SUPPLEMENT_SOURCES)
 
 
 def _key(value):
@@ -46,16 +53,17 @@ def rank_manual_search(tracks: Iterable[OnlineTrack], keyword: str) -> list[Onli
                 query in (_key(f"{value} {name}"), _key(f"{name} {value}"))
                 for name in performers if name))
 
+        supplement = 1 if _is_supplement(track) else 0
         if matches(title):
-            return 0
+            return 0, supplement
         if (base != title and matches(base)) or any(matches(alias) for alias in aliases):
-            return 1
+            return 1, supplement
         if query in artist_keys and len(query) > 1:
-            return 2
+            return 2, supplement
         if len(query) > 1 and (
             (_HAN_TITLE.fullmatch(query) and query in title_key) or f" {query} " in f" {title_key} "
         ):
-            return 3
-        return 4
+            return 3, supplement
+        return 4, supplement
 
     return sorted(tracks, key=rank)
