@@ -33,6 +33,7 @@ from .online.resolver import (
     _pick_best,
     _pick_candidates,
     _pick_play_headers,
+    _primary_candidates,
     _quality_score,
 )
 from .playback_state import (
@@ -1502,7 +1503,10 @@ class MusicController:
                     # 同音质同耗时时酷我系仍优先兜底，验证过能播）。
                     # failover：候选列表逐个试 get_play_url，第一个拿到 URL 的胜出
                     # （某源该歌 VIP/档位限制拿不到 URL 时，自动试下一个源）。
+                    # 平铺候选供界面展示/手动点选（含翻唱/伴奏/Live/异版本）；
+                    # 自动播放 failover 只在首选录音组内替换，不跨版本落翻唱伴奏。
                     candidates = _pick_candidates(all_tracks, self.online_manager)
+                    primary = _primary_candidates(all_tracks, self.online_manager)
                     # P1 候选旁路：推给 UI（自动播代码不动；异常不影响播放）
                     try:
                         self._publish_candidates(query, candidates)
@@ -1510,14 +1514,15 @@ class MusicController:
                         logger.error(f"[Music] 候选推送失败（不影响播放）: {_e}")
                     _t_url_start = time.time()
                     chosen, play_result = None, None
-                    for cand in candidates:
+                    for cand in primary:
                         play_result = self._playback_url(cand)
                         if play_result and play_result.get("url"):
                             chosen = cand
                             break
 
                     if chosen is None:
-                        logger.error(f"[Music] 获取播放URL失败（{len(candidates)} 个候选均无 URL），无法在线播放")
+                        logger.error(f"[Music] 首选录音组均无可用 URL（{len(primary)} 个同源候选；"
+                                     f"其他版本未自动播放），无法在线播放")
                         return None
 
                     logger.info(f"[Music] 在线找到: {chosen.title} - {chosen.artist} (音源: {chosen.source_name})")
