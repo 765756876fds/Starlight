@@ -489,6 +489,99 @@ class JSMusicSource(MusicSource):
         ok = self.reload()
         return {"ok": ok, "error": None if ok else "reload-fail"}
 
+    # 单插件导入体积上限（2MB）：异常大文件直接拒绝，避免把非插件脚本写进目录。
+    _INSTALL_MAX_BYTES = 2 * 1024 * 1024
+
+    def install_plugin(self, source_path: str, kind: str) -> dict:
+        """把本地 .js 插件导入受控插件目录并 reload 生效（普通入口最小适配）。
+
+        - kind: "musicfree" → mf_dir；"lx" → lx_dir。
+        - 仅允许 .js；写入目录限定在 mf_dir / lx_dir 白名单内；文件名取 basename，
+          拒绝路径穿越；不覆盖已有同名插件（保护用户已导入/自改版本）。
+        - 复用现有 reload() 重扫桥接；不引入签名/权限中心等新安全体系。
+        返回 {"ok": True, "name", "file"} 或 {"ok": False, "error"}。
+        """
+        try:
+            target_dir_map = {"musicfree": self._mf_dir, "lx": self._lx_dir}
+            if kind not in target_dir_map:
+                return {"ok": False, "error": f"未知插件类型: {kind}"}
+            src = Path(source_path)
+            if not src.is_file():
+                return {"ok": False, "error": f"找不到插件文件: {source_path}"}
+            if src.suffix.lower() != ".js":
+                return {"ok": False, "error": "仅接受 .js 插件文件"}
+            size = src.stat().st_size
+            if size <= 0:
+                return {"ok": False, "error": "插件文件为空"}
+            if size > self._INSTALL_MAX_BYTES:
+                return {"ok": False, "error": f"插件过大（{size} 字节），超过导入上限"}
+            name = src.name
+            if name in (".", "..") or "/" in name or "\\" in name:
+                return {"ok": False, "error": "非法插件文件名"}
+
+            dst_dir = Path(target_dir_map[kind])
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            target = (dst_dir / name).resolve()
+            allowed = {Path(self._mf_dir).resolve(), Path(self._lx_dir).resolve()}
+            if not any(target.is_relative_to(d) for d in allowed):
+                return {"ok": False, "error": "拒绝写入音源目录外文件"}
+            if target.exists():
+                return {"ok": False, "error": f"已存在同名插件: {name}，未覆盖"}
+
+            data = src.read_bytes()
+            tmp = target.with_suffix(target.suffix + ".tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+            print(f"[JSBridge] 导入插件: {target} ({kind})", flush=True)
+            try:
+                ok = self.reload()
+            except Exception as e:
+                self._rollback_install(target)
+                recovered = self._restore_after_rollback()
+                return {"ok": False, "error": f"重载异常，已回退本次文件: {e}",
+                        "recovered": recovered}
+            if not ok:
+                self._rollback_install(target)
+                recovered = self._restore_after_rollback()
+                return {"ok": False, "error": "reload-fail: 新插件未通过重载，已回退本次文件",
+                        "recovered": recovered}
+            return {"ok": True, "name": name, "file": str(target), "error": None}
+        except Exception as e:  # noqa: BLE001 - 导入失败回传 UI
+            return {"ok": False, "error": str(e)}
+
+    def _rollback_install(self, target: Path) -> None:
+        """回退本次新导入的插件文件（仅限受控白名单目录）。
+
+        仅删除本次 install_plugin 新建的文件；既有用户插件在入口已按"同名不覆盖"
+        保护，不会被此处删除。残留 .tmp 一并清理。回退失败只记日志，不掩盖原始错误。
+        """
+        try:
+            allowed = {Path(self._mf_dir).resolve(), Path(self._lx_dir).resolve()}
+            real = target.resolve()
+            if not any(real.is_relative_to(d) for d in allowed):
+                return
+            if real.is_file():
+                os.remove(real)
+                print(f"[JSBridge] 回退导入的插件: {real}", flush=True)
+            tmp = target.with_suffix(target.suffix + ".tmp")
+            if tmp.is_file():
+                os.remove(tmp)
+        except OSError as e:
+            print(f"[JSBridge] 回退插件文件失败（需手动清理 {target}）: {e}", flush=True)
+
+    def _restore_after_rollback(self) -> bool:
+        """回退本次导入后，按既有插件目录重启 bridge，尽量恢复宿主可用状态。
+
+        reload 失败时旧进程已被终止、新进程可能未就绪；仅删本次新增文件不足以
+        让宿主回到可用状态。此处再 reload 一次，按回退后的干净目录拉起 bridge。
+        二次恢复失败只记日志，不掩盖原始导入错误。
+        """
+        try:
+            return bool(self.reload())
+        except Exception as e:  # noqa: BLE001 - 恢复失败不掩盖原始错误
+            print(f"[JSBridge] 回退后恢复 bridge 失败（需手动刷新/重启）: {e}", flush=True)
+            return False
+
     def _parse_tracks(self, result: list) -> list[OnlineTrack]:
         out: list[OnlineTrack] = []
         for r in result:

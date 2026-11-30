@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QFontComboBox,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -671,10 +672,15 @@ class SettingsPanel(QWidget):
         else:
             self.btn_refresh_plugins.setToolTip("重新加载普通入口已有的插件配置，期间会短暂中断搜索")
             self.btn_refresh_plugins.clicked.connect(self._on_refresh_plugins)
+            self.btn_import_plugin = QPushButton("导入 JS 插件")
+            self.btn_import_plugin.setToolTip("选择本地 .js 插件导入到受控目录并重载；仅接受有权使用的来源")
+            self.btn_import_plugin.clicked.connect(self._on_import_plugin)
         self.lbl_plugin_status = QLabel("")
         self.lbl_plugin_status.setWordWrap(True)
         self.lbl_plugin_status.setStyleSheet(f"color: {Colors.TEXT_SECONDARY}; font-size: {Tokens.FONT_SIZE_SUB}px;")
         btns.addWidget(self.btn_refresh_plugins)
+        if not self._controlled_sources:
+            btns.addWidget(self.btn_import_plugin)
         btns.addWidget(self.lbl_plugin_status)
         btns.addStretch()
         lay.addLayout(btns)
@@ -837,6 +843,51 @@ class SettingsPanel(QWidget):
         if btn is not None:
             btn.setEnabled(True)
 
+    def _on_import_plugin(self) -> None:
+        """选择本地 .js 插件 → 选宿主类型 → 后台导入受控目录并重载（复用刷新回调）。"""
+        if self._music is None or self._js_source is None or self._reloading:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "选择 JS 插件", "", "JS 插件 (*.js)")
+        if not path:
+            return
+        kind, accepted = QInputDialog.getItem(
+            self, "插件类型", "选择插件宿主类型：", ["MusicFree", "洛雪 (LX)"], 0, False)
+        if not accepted:
+            return
+        kind_key = "lx" if kind.startswith("洛雪") else "musicfree"
+        # 简明来源与运行风险提醒：第三方 JS 脚本运行时可联网请求音源接口，
+        # 也可能读取本地信息；仅导入来源可靠、有权使用的插件。不关闭系统防护。
+        if not glass_question(
+            self,
+            "导入第三方 JS 插件",
+            "该插件为第三方脚本，运行时会联网请求音源接口，也可能读取本机信息。\n\n"
+            "请仅导入来源可靠、你有权使用的插件；来源不明、含卡密/代理或被安全软件"
+            "拦截的插件不要导入。导入后如异常，可在插件列表删除并自动回退本次文件。\n\n"
+            "确定继续导入？",
+        ):
+            return
+        self._reloading = True
+        if hasattr(self, "btn_import_plugin"):
+            self.btn_import_plugin.setEnabled(False)
+        self.lbl_plugin_status.setText("正在导入插件…")
+
+        def worker():
+            try:
+                result = self._js_source.install_plugin(path, kind_key)
+            except Exception as e:  # noqa: BLE001 - 回传 UI 展示
+                result = {"ok": False, "error": str(e)}
+            try:
+                n = len(self._js_source.list_plugins() or [])
+            except Exception:
+                n = 0
+            if result.get("ok"):
+                self._import_result_tail = f"已导入插件 {result.get('name', '?')}（{kind_key}）"
+            else:
+                self._import_result_tail = f"导入失败: {result.get('error') or '未知错误'}"
+            self._refresh_done.emit(bool(result.get("ok")), n)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _on_refresh_plugins(self) -> None:
         if self._music is None or self._js_source is None or self._reloading:
             return
@@ -860,10 +911,13 @@ class SettingsPanel(QWidget):
         self._reloading = False
         self.btn_refresh_plugins.setEnabled(True)
         self.btn_refresh_plugins.setText("刷新已配置插件")
-        tail = getattr(self, "_delete_result_tail", "")
+        if hasattr(self, "btn_import_plugin"):
+            self.btn_import_plugin.setEnabled(True)
+        tail = getattr(self, "_delete_result_tail", "") or getattr(self, "_import_result_tail", "")
         if tail:
             self.lbl_plugin_status.setText(tail)
             self._delete_result_tail = ""
+            self._import_result_tail = ""
             self._render_plugins()
             self._notify_online_sources_changed()
             return

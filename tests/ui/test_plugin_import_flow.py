@@ -1,6 +1,7 @@
 """Configuration import and source presentation in the music settings UI."""
 import json
 import os
+import time
 from unittest.mock import Mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -172,3 +173,66 @@ def test_music_panel_refresh_no_music_no_crash(qapp):
         panel.refresh_online_sources()   # 不应抛异常
     finally:
         panel._timer.stop()
+
+
+class _FakeJsSource:
+    """桥接源替身：记录 install_plugin 调用，不起真 node。"""
+    def __init__(self):
+        self.calls = []
+
+    def list_plugins(self):
+        return []
+
+    def install_plugin(self, path, kind):
+        self.calls.append((path, kind))
+        return {"ok": True, "name": os.path.basename(path), "file": path, "error": None}
+
+
+def test_legacy_panel_shows_js_import_and_routes_install(qapp, tmp_path, monkeypatch):
+    """普通（legacy）入口显示「导入 JS 插件」；选择 .js + MusicFree 后定向调用桥接导入。"""
+    from pathlib import Path
+    from app.ui.panels.settings_panel import SettingsPanel
+
+    js = _FakeJsSource()
+
+    class _Online:
+        allow_legacy_sources = True
+        def get_source(self, name):
+            return js if name == "js_bridge" else None
+
+    class _Music:
+        online_manager = _Online()
+        def get_online_sources(self):
+            return ["js_bridge"]
+        def get_play_mode(self):
+            return "sequential"
+        def is_highlight_mode(self):
+            return False
+        def get_volume(self):
+            return 70
+        def search_local(self, kw=""):
+            return []
+        def get_current_song(self):
+            return None
+
+    plugin = tmp_path / "demo.js"
+    plugin.write_text("module.exports = {name: 'demo'};", encoding="utf-8")
+    monkeypatch.setattr("PySide6.QtWidgets.QFileDialog.getOpenFileName",
+                        lambda *_: (str(plugin), ""))
+    monkeypatch.setattr("PySide6.QtWidgets.QInputDialog.getItem",
+                        lambda *_, **__: ("MusicFree", True))
+    # 导入前第三方风险确认框：测试中直接确认
+    monkeypatch.setattr("app.ui.panels.settings_panel.glass_question",
+                        lambda *_, **__: True)
+
+    panel = SettingsPanel(music=_Music())
+    try:
+        assert hasattr(panel, "btn_import_plugin")
+        panel.btn_import_plugin.click()
+        until = time.monotonic() + 3
+        while not js.calls and time.monotonic() < until:
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert js.calls == [(str(plugin), "musicfree")]
+    finally:
+        panel.close()

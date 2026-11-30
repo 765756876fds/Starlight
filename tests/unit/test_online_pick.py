@@ -4,14 +4,16 @@ import pytest
 pytestmark = pytest.mark.unit
 
 from app.music.controller import (
-    _kw_bonus, _normalize, _pick_best, _pick_candidates, _quality_score,
+    _kw_bonus, _normalize, _pick_best, _pick_candidates, _primary_candidates,
+    _quality_score,
 )
 from app.music.online.models import OnlineTrack
 
 
-def _trk(name, title, artist, raw):
+def _trk(name, title, artist, raw, *, album="", duration=0):
     return OnlineTrack(source_name=name, track_id="t1", title=title,
-                       artist=artist, extra={"_raw": raw})
+                       artist=artist, album=album, duration_seconds=duration,
+                       extra={"_raw": raw})
 
 
 class FakeMgr:
@@ -128,14 +130,49 @@ def test_pick_candidates_returns_sorted_list():
     assert [c.source_name for c in cands] == ["kg", "kw"]   # 音质优先
 
 
-def test_pick_candidates_excludes_other_song():
-    # 别的歌手的 flac 不进候选（首选组 = 首条所在组）
+def test_pick_candidates_keeps_other_version_as_fallback():
+    # 平铺候选（界面展示/手动点选）：首选组排最前；不同版本/翻唱附后保留，不丢弃。
     tracks = [
-        _trk("kw", "晴天", "周杰伦", {"qualities": {"low": {}, "standard": {}}}),
-        _trk("kg", "晴天", "晚风纯音", {"qualities": {"low": {}, "high": {}}}),
+        _trk("kw", "晴天", "周杰伦", {"qualities": {"low": {}, "standard": {}}}),  # 首选组
+        _trk("kg", "晴天", "晚风纯音", {"qualities": {"low": {}, "high": {}}}),    # 其他版本
     ]
     cands = _pick_candidates(tracks, FakeMgr())
-    assert [c.artist for c in cands] == ["周杰伦"]
+    assert cands[0].artist == "周杰伦"            # 首选不被高音质翻唱抢走
+    assert [c.artist for c in cands] == ["周杰伦", "晚风纯音"]  # 其他版本保留供手动选择
+
+
+# ---------- _primary_candidates（自动播放 failover 仅限同录音首选组）----------
+
+def test_primary_candidates_excludes_other_versions():
+    # 自动 failover 只在同一录音的不同音源间替换；翻唱/伴奏/Live/异歌手版本
+    # 不在首选组内：原唱组拿不到地址时不自动落播这些版本。
+    tracks = [
+        _trk("kw", "晴天", "周杰伦", {"qualities": {"low": {}, "standard": {}}}),  # 首选组
+        _trk("kg", "晴天", "周杰伦", {"qualities": {"low": {}, "high": {}}}),       # 同录音另一音源
+        _trk("wy", "晴天 (伴奏)", "周杰伦", {"qualities": {"low": {}}}),            # 伴奏版本
+        _trk("tx", "晴天", "晚风纯音", {"qualities": {"low": {}, "high": {}}}),    # 异歌手翻唱
+    ]
+    primary = _primary_candidates(tracks, FakeMgr())
+    assert [c.source_name for c in primary] == ["kg", "kw"]
+    assert all(c.title == "晴天" and c.artist == "周杰伦" for c in primary)
+
+
+def test_primary_candidates_empty_and_single():
+    assert _primary_candidates([], FakeMgr()) == []
+    t = _trk("kw", "晴天", "周杰伦", None)
+    assert _primary_candidates([t], FakeMgr()) == [t]
+
+
+def test_pick_candidates_groups_same_recording_keeps_versions():
+    # 同一录音多源合并到首选组并组内择优；伴奏/Live 等不同版本附后保留。
+    tracks = [
+        _trk("kw", "晴天", "周杰伦", {"qualities": {"low": {}, "standard": {}}}),
+        _trk("kg", "晴天", "周杰伦", {"qualities": {"low": {}, "high": {}}}),
+        _trk("wy", "晴天 (伴奏)", "周杰伦", {"qualities": {"low": {}}}),
+    ]
+    cands = _pick_candidates(tracks, FakeMgr())
+    assert [c.source_name for c in cands[:2]] == ["kg", "kw"]  # 首选组内音质优先
+    assert cands[2].title == "晴天 (伴奏)"                      # 伴奏版本后备保留
 
 
 def test_pick_candidates_empty():
@@ -145,6 +182,48 @@ def test_pick_candidates_empty():
 def test_pick_candidates_single():
     t = _trk("kw", "晴天", "周杰伦", None)
     assert _pick_candidates([t], FakeMgr()) == [t]
+
+
+# ---------- 多特征录音细分（时长/专辑/版本/标识符）----------
+
+def test_primary_excludes_short_preview_by_duration():
+    # 同名同歌手：完整版 267.9s 与 45.0s 试听片段时长冲突，不并入同一首选组；
+    # 自动 failover 不把试听片段当作完整版替换。
+    tracks = [
+        _trk("kw", "江南", "林俊杰", {"qualities": {"high": {}}},
+             album="第二天堂", duration=267.9),
+        _trk("kg", "江南", "林俊杰", {"qualities": {"high": {}}},
+             album="第二天堂", duration=45.0),
+    ]
+    primary = _primary_candidates(tracks, FakeMgr())
+    assert len(primary) == 1
+    assert primary[0].source_name == "kw"
+    assert primary[0].duration_seconds == 267.9
+
+
+def test_primary_keeps_same_album_duration_multi_source():
+    # 同名同歌手、同专辑同时长：不同音源属同一录音，组内择优保留。
+    tracks = [
+        _trk("kw", "曹操", "林俊杰", {"qualities": {"standard": {}}},
+             album="曹操", duration=242.0),
+        _trk("kg", "曹操", "林俊杰", {"qualities": {"high": {}}},
+             album="曹操", duration=242.0),
+    ]
+    primary = _primary_candidates(tracks, FakeMgr())
+    assert [c.source_name for c in primary] == ["kg", "kw"]
+
+
+def test_primary_splits_conflicting_album():
+    # 同名同歌手但专辑不同 → 不同录音，不并入首选组。
+    tracks = [
+        _trk("kw", "晴天", "周杰伦", {"qualities": {"high": {}}},
+             album="叶惠美", duration=269.0),
+        _trk("wy", "晴天", "周杰伦", {"qualities": {"high": {}}},
+             album="精选集", duration=269.0),
+    ]
+    primary = _primary_candidates(tracks, FakeMgr())
+    assert len(primary) == 1
+    assert primary[0].album == "叶惠美"
 
 
 # ---------- _kw_bonus ----------
