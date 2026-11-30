@@ -31,6 +31,7 @@ class FakeMpv:
         self._properties = {}
         self._loadfile_count = 0
         self._succeed_on_retry = succeed_on_retry
+        self._pos = 0.0
 
     def on_property_change(self, name, cb):
         self.calls.append(("on_property_change", name))
@@ -67,7 +68,8 @@ class FakeMpv:
                 return {"codec": "mp3"}
             return {"codec": self._codec} if self._codec else None
         if name == "time-pos":
-            return 1.0
+            self._pos += 0.15
+            return self._pos
         return self._properties.get(name)
 
     def set_property(self, name, value):

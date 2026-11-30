@@ -31,7 +31,8 @@ from PySide6.QtWidgets import QWidget
 
 from ...core.event_bus import EventType
 from ...music.lyrics import (
-    LyricDocument, find_local_lrc, load_lyric_document, lyric_grade, parse_document,
+    LyricDocument, find_local_lrc, load_lyric_document, lyric_grade, lyric_score,
+    parse_document,
 )
 from ..settings_store import load_lyrics_prefs, save_lyrics_prefs
 
@@ -79,6 +80,8 @@ class LyricsWindow(QWidget):
         # 歌词请求代次（在线取词过期校验：旧请求迟到结果不得覆盖新歌）与关闭守卫
         self._lyric_seq = 0
         self._closed = False
+        # 第二轮独立源补充是否在途：在途时空占位保持 loading，不提前置为最终无歌词
+        self._enrich_pending = False
         self._track_requested.connect(self._on_lyric_requested)
         self._lyric_fetched.connect(self._on_lyric_fetched)
 
@@ -267,9 +270,11 @@ class LyricsWindow(QWidget):
                 "key": key,
                 "title": str(song.get("title") or ""),
                 "artist": str(song.get("artist") or ""),
+                "album": str(song.get("album") or ""),
                 "path": str(song.get("path") or ""),
                 "source_name": str(song.get("source_name") or ""),
                 "track_id": str(song.get("track_id") or ""),
+                "duration": song.get("duration_seconds") or song.get("duration") or 0,
             }
             plugin_identity = song.get("authorization_plugin")
             if isinstance(plugin_identity, str):
@@ -282,7 +287,9 @@ class LyricsWindow(QWidget):
                 "artist": str(getattr(song, "artist", "") or ""),
                 "path": str(getattr(song, "path", "") or ""),
                 "source_name": str(getattr(song, "source_name", "") or ""),
-                "track_id": str(getattr(song, "track_id", "") or ""),
+                "track_id": str(getattr(song, "track_id") or ""),
+                "album": str(getattr(song, "album", "") or ""),
+                "duration": getattr(song, "duration_seconds", 0) or getattr(song, "duration", 0) or 0,
             }
             plugin_identity = getattr(song, "authorization_plugin", None)
             if isinstance(plugin_identity, str):
@@ -365,8 +372,11 @@ class LyricsWindow(QWidget):
             doc_plugin = parse_document(raw) if raw else None
         except Exception:
             doc_plugin = None
+        # 首轮结果先投递占位（设标题）；将进入第二轮补充时标记在途，
+        # 空占位保持 loading，不在独立源返回前提前显示最终无歌词。
         self._deliver_lyric(seq, snapshot, doc_plugin)
         if doc_plugin is None or lyric_grade(doc_plugin) < 2:
+            self._enrich_pending = True
             threading.Thread(
                 target=self._enrich_external, args=(snapshot, seq),
                 daemon=True, name="lyrics-enrich",
@@ -379,12 +389,16 @@ class LyricsWindow(QWidget):
             from ...music.online.lyric_sources import collect_external, pick_best
             external = [doc for _, doc in collect_external(
                 snapshot.get("title", ""), snapshot.get("artist", ""),
-                snapshot.get("album", ""), 0.0)]
+                snapshot.get("album", ""), snapshot.get("duration", 0.0))]
             best = pick_best(external)
         except Exception:
             best = None
+        # 第二轮收口：在途标记先复位，空结果据此置为最终无歌词占位。
+        self._enrich_pending = False
         if best is not None:
             self._deliver_lyric(seq, snapshot, best)
+        else:
+            self._deliver_lyric(seq, snapshot, None)
 
     def _deliver_lyric(self, seq: int, snapshot: dict,
                        doc: LyricDocument | None) -> None:
@@ -464,15 +478,31 @@ class LyricsWindow(QWidget):
         if self._started:
             self._sync()
 
+    def _current_lyric_state(self) -> tuple[int, float]:
+        doc = LyricDocument(self._lines, self._word_cues, self._plain_lines)
+        return lyric_grade(doc), lyric_score(doc)
+
     def _apply_lyric(self, snapshot: dict, lines: list) -> None:
-        """窗口线程：写入歌词并重绘（无歌词 → 占位标题，保留原语义）。"""
+        """窗口线程：写入歌词并重绘（无歌词 → 占位标题，保留原语义）。
+
+        非空结果仅在质量不低于现有时才替换：外部逐行/普通文本不能把已有的
+        逐行/逐字歌词降级；同级按覆盖评分比较，外部不更高则保留现有。
+        """
         if self._closed:
             return
         title = snapshot["title"]
+        new_doc = lines if isinstance(lines, LyricDocument) else LyricDocument(list(lines))
+        if new_doc.lines or new_doc.words or new_doc.plain:
+            new_grade, new_score = lyric_grade(new_doc), lyric_score(new_doc)
+            cur_grade, cur_score = self._current_lyric_state()
+            if new_grade < cur_grade or (new_grade == cur_grade and new_score < cur_score):
+                return
         if lines:
             self.set_lyrics(lines, title)
         else:
-            self.set_lyrics([], title)
+            # 独立源补充仍在途 → 保持 loading；第二轮确认无词才收尾为 missing。
+            status = "loading" if getattr(self, "_enrich_pending", False) else "missing"
+            self.set_lyrics([], title, status=status)
 
     def set_lyrics(self, lines: list[tuple[float, str]] | LyricDocument, title: str = "", *, status=None) -> None:
         doc = lines if isinstance(lines, LyricDocument) else LyricDocument(list(lines))

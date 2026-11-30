@@ -2541,15 +2541,15 @@ class MusicController:
 
         - 代次/意图由 valid() 绑定：代次变化、用户停止即中止，不读取上一首歌
           残留属性；
-        - 先见到 codec 再要求 time-pos 为有限数值（排除 NaN/Inf）；窗口内进度
-          前进即确认；流已持续存在一小段且位置为正值时，容忍网络流位置短暂停滞；
+        - 先见到 codec 再要求 time-pos 为有限数值（排除 NaN/Inf）；进度较首见
+          基线实际前进才确认；静止的正数位置可能是缓冲停滞或上一首残留属性，
+          不据此判起播成功；
         - 慢首包允许 codec 晚出现，不因固定短窗口误杀正常起播；
         - 不强制 URL 全等（在线流可能经重定向/切片）。
         """
         read = self.mpv.get_property
         deadline = time.monotonic() + timeout
         baseline = None
-        codec_seen_at = None
         while valid() and time.monotonic() < deadline:
             track = read("current-tracks/audio", timeout=.12)
             pos = read("time-pos", timeout=.12)
@@ -2559,11 +2559,9 @@ class MusicController:
             if has_codec and finite:
                 if baseline is None:
                     baseline = pos
-                    codec_seen_at = time.monotonic()
                 elif pos - baseline >= 0.03:
-                    return valid()
-                elif (pos > 0 and codec_seen_at is not None
-                      and time.monotonic() - codec_seen_at >= 0.6):
+                    # 仅当进度较首见基线实际前进才确认起播；静止的正数 time-pos
+                    # 可能是缓冲停滞或上一首残留属性，不能直接证明播放成功。
                     return valid()
             time.sleep(.04)
         return False

@@ -35,13 +35,21 @@ def _norm(value) -> str:
     return re.sub(r"\s+", "", str(value or "")).lower()
 
 
-def _meta_matches(title: str, artist: str, names: list, anames: list) -> bool:
-    """标题与艺人任一相符即通过；空目标字段不拦截。双向包含容错译名/后缀。"""
+def _meta_matches(title: str, artist: str, names: list, anames: list,
+                   ref_duration: float = 0.0, src_duration: float = 0.0) -> bool:
+    """标题与艺人任一相符即通过；空目标字段不拦截。双向包含容错译名/后缀。
+
+    时长校验：两侧时长均已知且偏差同时超过 15s 与 20% 时，视为异版本/异录音，拒绝。
+    """
     t, a = _norm(title), _norm(artist)
     if t and not any(t in _norm(n) or _norm(n) in t for n in names):
         return False
     if a and not any(a in _norm(n) or _norm(n) in a for n in anames):
         return False
+    if ref_duration > 0 and src_duration > 0:
+        diff = abs(ref_duration - src_duration)
+        if diff > 15 and diff / max(ref_duration, src_duration) > 0.20:
+            return False
     return True
 
 
@@ -69,7 +77,7 @@ def _cache_put(cache: "OrderedDict", key: str, value, limit: int) -> None:
 
 def fetch_amll(title: str, artist: str, album: str, duration: float = 0.0) -> LyricDocument | None:
     """AMLL TTML DB：检索 → 取 id 对应 TTML → 归一为 LyricDocument。"""
-    key = f"{_norm(title)}|{_norm(artist)}|{_norm(album)}"
+    key = f"{_norm(title)}|{_norm(artist)}|{_norm(album)}|{round(duration)}"
     if key in _amll_cache:
         return _amll_cache[key]
 
@@ -87,7 +95,7 @@ def fetch_amll(title: str, artist: str, album: str, duration: float = 0.0) -> Ly
 
     item = search[0]
     if not _meta_matches(title, artist, item.get("musicNames") or [],
-                         item.get("artistNames") or []):
+                         item.get("artistNames") or [], ref_duration=duration):
         return None
 
     detail = _http_json(f"{_AMLL_BASE}/v1/lyrics/get", {"id": item.get("id")})
@@ -104,7 +112,7 @@ def fetch_amll(title: str, artist: str, album: str, duration: float = 0.0) -> Ly
 
 def fetch_lrclib(title: str, artist: str, album: str, duration: float = 0.0) -> LyricDocument | None:
     """LRCLIB：行级 LRC（synced）优先，普通文本兜底。"""
-    key = f"{_norm(title)}|{_norm(artist)}|{_norm(album)}"
+    key = f"{_norm(title)}|{_norm(artist)}|{_norm(album)}|{round(duration)}"
     if key in _lrclib_cache:
         return _lrclib_cache[key]
 
@@ -116,8 +124,10 @@ def fetch_lrclib(title: str, artist: str, album: str, duration: float = 0.0) -> 
     body = _http_json(f"{_LRCLIB_BASE}/api/get", params)
     if not body:
         return None
+    src_duration = body.get("duration") or 0
     if not _meta_matches(title, artist, [body.get("track_name") or ""],
-                          [body.get("artist_name") or ""]):
+                          [body.get("artist_name") or ""],
+                          ref_duration=duration, src_duration=src_duration):
         return None
     synced = body.get("syncedLyrics")
     plain = body.get("plainLyrics")

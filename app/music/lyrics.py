@@ -222,8 +222,7 @@ def parse_ttml(text: str | None) -> LyricDocument:
     except ParseError:
         return doc
 
-    lines: list[tuple[float, str]] = []
-    words: dict[int, tuple[WordCue, ...]] = {}
+    parsed: list[tuple[float, str, tuple[WordCue, ...]]] = []
     for paragraph in root.iter():
         if _local_tag(paragraph.tag) != "p":
             continue
@@ -252,11 +251,11 @@ def parse_ttml(text: str | None) -> LyricDocument:
             cursor = last
         if not line_text.strip():
             continue
-        row = len(lines)
-        lines.append((max(0., p_begin), line_text))
-        if spans:
-            words[row] = tuple(spans)
-    lines.sort(key=lambda row: row[0])
+        parsed.append((max(0., p_begin), line_text, tuple(spans)))
+    # 按起始时间重排行后，字级 cue 按新行号重建映射，避免排序后逐字动画错位。
+    parsed.sort(key=lambda row: row[0])
+    lines = [(begin, text) for begin, text, _ in parsed]
+    words = {index: spans for index, (_, _, spans) in enumerate(parsed) if spans}
     return LyricDocument(lines, words, [])
 
 
