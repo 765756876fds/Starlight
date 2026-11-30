@@ -182,7 +182,10 @@ def fetch_lrcapi(title: str, artist: str, album: str = "",
 
 def collect_external(title: str, artist: str, album: str = "",
                      duration: float = 0.0) -> list[tuple[str, LyricDocument]]:
-    """返回 [(source, doc)]：AMLL 逐字优先，LRCLIB 行级，LrcApi 行级补充。失败源跳过。"""
+    """返回 [(source, doc)]：AMLL 逐字、LRCLIB 行级为已验证源；LrcApi 为未验证兜底。
+
+    择优由 pick_best 保证：已验证源优先，LrcApi 仅在已验证源均无结果时兜底参与。
+    """
     out: list[tuple[str, LyricDocument]] = []
     amll = fetch_amll(title, artist, album, duration)
     if amll is not None:
@@ -196,9 +199,30 @@ def collect_external(title: str, artist: str, album: str = "",
     return out
 
 
-def pick_best(docs: list[LyricDocument]) -> LyricDocument | None:
-    """按 逐字 > 逐行 > 普通文本、同等级按覆盖度择优；空列表返回 None。"""
-    valid = [d for d in docs if lyric_score(d) >= 0]
+# 已通过标题/艺人/时长版本校验的源；其余源（如 LrcApi 无回传元数据）仅作兜底。
+_VERIFIED_SOURCES = {"amll-ttml", "lrclib"}
+
+
+def _split_entry(item):
+    """兼容 (source, doc) 元组与旧的裸 doc 列表两种入参。"""
+    if isinstance(item, tuple) and len(item) == 2:
+        return item[0], item[1]
+    return None, item
+
+
+def pick_best(entries) -> LyricDocument | None:
+    """择优：已验证版本源优先；其为空时才采用未验证兜底源。
+
+    同等级内按覆盖评分（逐字 > 逐行 > 普通文本）比较。未验证兜底源（LrcApi）
+    缺少曲名/艺人/时长回传，不能仅凭歌词行数更多替换已有准确版本。
+    """
+    valid = []
+    for item in entries or []:
+        src, doc = _split_entry(item)
+        if doc is not None and lyric_score(doc) >= 0:
+            valid.append((src, doc))
     if not valid:
         return None
-    return max(valid, key=lyric_score)
+    verified = [(s, d) for s, d in valid if s in _VERIFIED_SOURCES]
+    pool = verified or valid
+    return max(pool, key=lambda sd: lyric_score(sd[1]))[1]

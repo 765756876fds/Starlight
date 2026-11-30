@@ -1,7 +1,7 @@
 """电影源管理：多源配置（settings.yaml movie.sources 持久化）+ 三合一测源。
 
 设计（包2c后续，用户批准）：
-- 内置 9 个实测可用源 DEFAULT_SOURCES（量子置顶）
+- 内置默认源 DEFAULT_SOURCES（量子置顶；360/墨斗主线路，iKun 备用可选）
 - settings.yaml movie.sources 用户增删持久化：一旦存在即以 settings 为准
   （用户删除永久生效，不会从代码默认加回来）
 - active_source：搜索当前源（策略 C：当前源挂了自动换，最多 3 个）
@@ -30,6 +30,8 @@ DEFAULT_SOURCES: list[dict[str, Any]] = [
     {"name": "无尽资源", "url": "https://api.wujinapi.com/api.php/provide/vod/from/wjm3u8/", "enabled": True},
     {"name": "360资源", "url": "https://360zy.com/api.php/provide/vod/", "enabled": True},
     {"name": "电影天堂", "url": "http://caiji.dyttzyapi.com/api.php/provide/vod/from/dyttm3u8/", "enabled": True},
+    {"name": "墨斗", "url": "https://www.mdzyapi.com/api.php/provide/vod/", "enabled": True},
+    {"name": "iKun备用", "url": "https://ikunzyapi.com/api.php/provide/vod/", "enabled": False},
 ]
 
 def _default_settings_path() -> str:

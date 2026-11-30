@@ -121,3 +121,42 @@ def test_expired_ui_context_stops_before_requesting_another_source(slow_cms):
             c.search_for_ui("公开测试片名", lambda: True, time.monotonic() + .12)
         assert read.call_count == 1
     assert c._search_local.context is None
+
+
+def test_detail_backfills_play_url_when_list_omits_it():
+    """list 仅回 vod_id、流地址在 detail 时，补调 detail 回填取址（iKun 类变体）。"""
+    import json
+    from urllib.parse import urlsplit, parse_qs
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            q = parse_qs(urlsplit(self.path).query)
+            ac = q.get("ac", [""])[0]
+            if ac == "detail":
+                body = {"list": [{"vod_id": 7, "vod_name": "满江红",
+                                  "vod_play_url": "正片$https://bfikuncdn.com/x/index.m3u8"}]}
+            else:
+                body = {"list": [{"vod_id": 7, "vod_name": "满江红", "vod_remarks": "正片"}]}
+            data = json.dumps(body, ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        c = MovieController.__new__(MovieController)
+        rows = c._search_one(f"http://127.0.0.1:{srv.server_port}/api.php/provide/vod/", "满江红", 5)
+        assert len(rows) == 1
+        assert rows[0]["first_name"] == "正片"
+        assert rows[0]["first_url"] == "https://bfikuncdn.com/x/index.m3u8"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(2)

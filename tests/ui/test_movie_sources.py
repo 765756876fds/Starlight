@@ -40,7 +40,7 @@ def test_default_sources_loaded():
     with tempfile.TemporaryDirectory() as d:
         m = MovieSourceManager(config_path=os.path.join(d, "s.yaml"))
         srcs = m.get_all_sources()
-        assert len(srcs) == 9
+        assert len(srcs) == 11
         assert srcs[0]["name"] == "量子资源"  # 量子置顶
         assert m.get_active_name() == "量子资源"
 
@@ -84,13 +84,13 @@ def test_user_removed_default_not_revived(tmp_path):
     """用户删除永久：写回一次后，默认源不复活。"""
     p = str(tmp_path / "settings.yaml")
     m1 = MovieSourceManager(config_path=p)
-    assert len(m1.get_all_sources()) == 9
+    assert len(m1.get_all_sources()) == 11
     m1.remove_source("量子资源")  # 触发写回（settings.movie.sources 接管）
 
     m2 = MovieSourceManager(config_path=p)
     names = [s["name"] for s in m2.get_all_sources()]
     assert "量子资源" not in names
-    assert len(names) == 8
+    assert len(names) == 10
 
 
 # ---------- _save 防覆盖写（P1） ----------
@@ -380,7 +380,7 @@ def test_panel_open_source_dialog():
 def test_dialog_rows_and_add(tmp_path):
     m = MovieSourceManager(config_path=str(tmp_path / "s.yaml"))
     dlg = MovieSourceDialog(manager=m)
-    assert dlg.list_widget.count() == 9
+    assert dlg.list_widget.count() == 11
     dlg.inp_name.setText("自建源B")
     dlg.inp_url.setText("https://b.com/api.php/provide/vod/")
     # _add_source 使用 movie_source_dialog 模块导入的自定义 glass_info，
@@ -388,7 +388,7 @@ def test_dialog_rows_and_add(tmp_path):
     with patch("app.ui.dialogs.movie_source_dialog.glass_info"):
         dlg._add_source()
     assert any(s["name"] == "自建源B" for s in m.get_all_sources())
-    assert dlg.list_widget.count() == 10
+    assert dlg.list_widget.count() == 12
 
 
 def test_dialog_set_active_and_delete(tmp_path):

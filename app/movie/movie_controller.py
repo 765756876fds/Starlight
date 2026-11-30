@@ -675,10 +675,11 @@ class MovieController:
         finally:
             r.close()
         items = []
+        detail_pending = []
         for v in data.get("list", []) or []:
             pu = v.get("vod_play_url") or ""
             first = first_play_url(pu)
-            items.append({
+            item = {
                 "vod_id": v.get("vod_id"),
                 "vod_name": v.get("vod_name", "") or "",
                 "vod_remarks": v.get("vod_remarks", "") or "",
@@ -686,7 +687,31 @@ class MovieController:
                 "play_url": pu,
                 "first_name": first[0] if first else "",
                 "first_url": first[1] if first else "",
-            })
+            }
+            items.append(item)
+            # 部分 CMS 变体 list 仅回 play_from、流地址在 detail 才给出；待补取址。
+            if not first and v.get("vod_id") is not None:
+                detail_pending.append(item)
+
+        for item in detail_pending:
+            if not self._search_current() or time.monotonic() >= deadline:
+                break
+            try:
+                dr = requests.get(url, params={"ac": "detail", "ids": item["vod_id"]},
+                                  timeout=(min(2., read_budget), read_budget), headers=UA)
+                dr.raise_for_status()
+                ddata = parse_cms_response(dr.text)
+                dl = ddata.get("list") or []
+                if not dl:
+                    continue
+                dpu = dl[0].get("vod_play_url") or ""
+                dfirst = first_play_url(dpu)
+                if dfirst:
+                    item["play_url"] = dpu
+                    item["first_name"] = dfirst[0]
+                    item["first_url"] = dfirst[1]
+            except requests.RequestException:
+                continue
         return items
 
     # ---- 选集 ----

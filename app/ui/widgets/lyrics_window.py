@@ -387,9 +387,9 @@ class LyricsWindow(QWidget):
         best: LyricDocument | None = None
         try:
             from ...music.online.lyric_sources import collect_external, pick_best
-            external = [doc for _, doc in collect_external(
+            external = collect_external(
                 snapshot.get("title", ""), snapshot.get("artist", ""),
-                snapshot.get("album", ""), snapshot.get("duration", 0.0))]
+                snapshot.get("album", ""), snapshot.get("duration", 0.0))
             best = pick_best(external)
         except Exception:
             best = None

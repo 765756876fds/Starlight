@@ -71,6 +71,16 @@ def test_pick_best_prefers_word_level():
     assert lyric_sources.pick_best([]) is None
 
 
+def test_pick_best_verified_beats_unverified_fallback():
+    """已验证版本源优先；未验证兜底（LrcApi）不能仅凭行数更多替换准确版本。"""
+    verified = parse_document("[00:01.00]晴天")
+    fallback = parse_document("[00:01.00]晴\n[00:04.00]天\n[00:07.00]周杰伦")
+    # 兜底覆盖度更高，但已验证源仍被选中
+    assert lyric_sources.pick_best([("lrclib", verified), ("lrcapi", fallback)]) is verified
+    # 无已验证源时才采用兜底
+    assert lyric_sources.pick_best([("lrcapi", fallback)]) is fallback
+
+
 def test_meta_match_title_and_artist():
     assert lyric_sources._meta_matches("晴天", "周杰伦", ["晴天"], ["周杰伦"])
     # 双向包含容错专辑后缀/译名
