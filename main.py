@@ -1343,7 +1343,10 @@ class Application:
         app = QApplication.instance() or QApplication(sys.argv)
         app.setQuitOnLastWindowClosed(False)
         from app.ui.single_instance import SingleInstance
-        self._single_instance = SingleInstance("Starlight", self._wake_main_window)
+        # 实例名支持环境变量覆盖：联合体验版用独立单例标识，避免与正式版互斥/互相唤醒；
+        # 未设置时保持默认 "Starlight"，正式版行为不变。
+        _instance_name = os.environ.get("STARLIGHT_INSTANCE_NAME", "Starlight")
+        self._single_instance = SingleInstance(_instance_name, self._wake_main_window)
         instance_role = self._single_instance.acquire_or_notify()
         if instance_role != "primary":
             logger.info("[SingleInstance] role=%s; exiting without business initialization",
