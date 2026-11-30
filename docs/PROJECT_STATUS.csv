@@ -29,3 +29,5 @@ M012,音乐,自动播放failover仅限同录音首选组（原唱组失败不自
 M013,音乐,增量搜索首批快速展示·后台收集·完成后仅自动重排一次（收集中不反复排序跳动）,已完成,P2,ui/panels/music_panel.py,离线夹具+定向回归绿,待实机观察,本分支,
 M014,音乐,JS插件导入失败回退本次新增文件（不删既有插件）+导入前第三方来源/运行风险提醒（受控体系不变）,已完成,P1,online/sources/js_source.py/ui/panels/settings_panel.py,单测+UI7通过,离线夹具桥接,本分支,
 M015,音乐,播放/下载音质偏好独立持久化；显式选择音质资源不可用提示失败不静默降级；大小不可靠显未知不编造,已完成,P2,playback_quality.py/downloader.py/download_options_dialog.py,定向回归绿,待实机复核,本分支,
+M016,音乐,产品链路闭环夹具验证（搜索首屏/单次重排/合并分组/播放暂停切歌/下载选档不降级/失败隔离/导入回退）,夹具通过·真实在线待实机,P2,控制器/面板/下载/导入定向测试,203 passed 4 skipped,完整GUI启动与整片播放下载待非代理环境,本分支,
+M017,音乐,历史FLAC尾部异常归因（样本数/STREAMINFO/PCM MD5比对）,已完成(研究区),P2,Research/tools/_flac_attribution.py,两样本PCM MD5匹配且样本数一致,非损坏非截断·容器尾部附加/坏帧,研究区不进PR,
