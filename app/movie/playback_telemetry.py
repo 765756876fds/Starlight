@@ -257,6 +257,10 @@ class TelemetryMonitor:
             self._job = (pipe, generation, current, source_tag(source),
                          advertised if isinstance(advertised, dict) else None, on_snapshot)
             self._reset_session()
+            # A fresh session must not expose the previous movie's healthy frame
+            # before its first valid sample arrives.
+            with self._lock:
+                self._snapshot = self._idle_snapshot()
             if self._thread is None:
                 self._thread = threading.Thread(
                     target=self._run, name="movie-telemetry", daemon=True)
@@ -269,6 +273,12 @@ class TelemetryMonitor:
             if suspend:
                 self._job = None
                 self._condition.notify_all()
+        if suspend:
+            # Suspend releases the old session: drop its healthy frame and close
+            # its event pipe so a later read cannot report stale movie state.
+            self._close_event_pipe()
+            with self._lock:
+                self._snapshot = self._idle_snapshot()
 
     def close(self):
         with self._condition:
@@ -517,6 +527,8 @@ class TelemetryMonitor:
                 if job is not self._job:
                     job = self._job
                     self._reset_session()
+                    with self._lock:
+                        self._snapshot = self._idle_snapshot()
             pipe, generation, current, tag, advertised, on_snapshot = job
             try:
                 with self._condition:
@@ -547,10 +559,21 @@ class TelemetryMonitor:
                 # Re-check ownership after the (possibly blocking) reader and
                 # snapshot construction: a session switch may have happened in
                 # between, so a stale old-generation snapshot must neither be
-                # published nor handed to a callback.
+                # published nor handed to a callback. Also re-run the external
+                # liveness callback: generation / index / mpv process must still
+                # match this job.
                 with self._condition:
                     if self._closed or self._job is not job:
                         continue
+                    still_alive = current()
+                if not still_alive:
+                    self._close_event_pipe()
+                    with self._lock:
+                        self._snapshot = self._idle_snapshot()
+                    with self._condition:
+                        if self._job is job:
+                            self._job = None
+                    continue
                 with self._lock:
                     self._snapshot = snapshot
                 if on_snapshot is not None:
@@ -578,6 +601,11 @@ class TelemetryMonitor:
                     self._condition.wait(self._interval)
             except Exception:
                 # Any collector failure is isolated; never propagate to the player.
+                # Drop the stale healthy frame and the broken event pipe rather
+                # than leaving an available/playing snapshot exposed.
                 with self._condition:
                     if self._job is job:
                         self._job = None
+                self._close_event_pipe()
+                with self._lock:
+                    self._snapshot = self._idle_snapshot()

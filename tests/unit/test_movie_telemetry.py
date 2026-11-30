@@ -368,6 +368,92 @@ def test_close_clears_snapshot_to_idle():
     assert not monitor._thread.is_alive()
 
 
+def test_exception_clears_previous_healthy_snapshot():
+    calls = {"n": 0}
+
+    def reader(_pipe):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return props(**{"time-pos": 2.0, "core-idle": False})
+        raise RuntimeError("boom after a healthy frame")
+
+    monitor = TelemetryMonitor(reader=reader, interval=.01)
+    monitor.start("pipe", 1, lambda: True)
+    try:
+        snap = wait_snapshot(monitor)
+        assert snap["available"] is True and snap["state"] == "playing"
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline and monitor.snapshot()["available"]:
+            time.sleep(.01)
+        snap = monitor.snapshot()
+        assert snap["available"] is False and snap["state"] == "unknown"
+    finally:
+        monitor.close()
+        monitor._thread.join(1)
+    assert not monitor._thread.is_alive()
+
+
+def test_current_false_after_read_discards_sample():
+    alive = threading.Event()
+    alive.set()
+    monitor = TelemetryMonitor(
+        reader=fixed_reader(**{"time-pos": 2.0, "core-idle": False}), interval=.01)
+    monitor.start("pipe", 1, lambda: alive.is_set())
+    try:
+        snap = wait_snapshot(monitor)
+        assert snap["state"] == "playing"
+        alive.clear()  # external generation/index/process changed; job not replaced
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline and monitor.snapshot()["available"]:
+            time.sleep(.01)
+        snap = monitor.snapshot()
+        assert snap["available"] is False and snap["state"] == "unknown"
+    finally:
+        monitor.close()
+        monitor._thread.join(1)
+
+
+def test_suspend_clears_snapshot_to_idle():
+    monitor = TelemetryMonitor(reader=fixed_reader(**{"time-pos": 2.0}), interval=.01)
+    monitor.start("pipe", 1, lambda: True)
+    try:
+        assert wait_snapshot(monitor)["available"] is True
+        monitor.interrupt(suspend=True)
+        snap = monitor.snapshot()
+        assert snap["available"] is False and snap["state"] == "unknown"
+    finally:
+        monitor.close()
+        monitor._thread.join(1)
+
+
+def test_new_session_hides_previous_until_first_valid_sample():
+    enter_new = threading.Event()
+
+    def reader(pipe):
+        if pipe == "old":
+            return props(**{"time-pos": 1.0, "core-idle": False})
+        enter_new.wait(1.0)
+        return props(**{"time-pos": 9.0, "core-idle": False})
+
+    monitor = TelemetryMonitor(reader=reader, interval=.01)
+    monitor.start("old", 1, lambda: True)
+    try:
+        assert wait_snapshot(monitor)["generation"] == 1
+        monitor.start("new", 2, lambda: True)
+        # Before the new session's first valid sample, the old movie's healthy
+        # frame must not be exposed.
+        snap = monitor.snapshot()
+        assert snap["generation"] is None and snap["available"] is False
+        enter_new.set()
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline and monitor.snapshot()["generation"] != 2:
+            time.sleep(.01)
+        assert monitor.snapshot()["generation"] == 2
+    finally:
+        monitor.close()
+        monitor._thread.join(1)
+
+
 def test_reader_none_marks_snapshot_unavailable():
     monitor = TelemetryMonitor(reader=Mock(return_value=None), interval=.01)
     monitor.start("pipe", 1, lambda: True)
