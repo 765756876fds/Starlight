@@ -25,3 +25,7 @@ M008,音乐,JS音源兼容入口最小恢复（白名单目录导入/复用reloa
 M009,音乐,可复用音源验收工具（加载/搜索时延/身份版本/地址/编码码率/完整性/歌词/异常/互补矩阵）,已完成(研究区),P2,Research/tools/source_acceptance.py+host_pool_check.py,离线自检通过,4候选实测出报告,研究区不进PR,
 M010,音乐,实际音源恢复与宿主搜索/播放/歌词/下载验证,研究环境实测·待实机复核,P1,acceptance_out2报告,宿主层贯通,播放到可用地址+前缀可达,不随包内置音源,
 M011,音乐,音源池基础能力（同录音合并/异版本保留/单次择优/单源失败隔离）,已完成,P2,online/resolver.py,单测通过,全量unit4059绿,本分支,
+M012,音乐,自动播放failover仅限同录音首选组（原唱组失败不自动落翻唱/伴奏/Live/异版本；异版本保留供手动点选）,已完成,P0,online/resolver.py/controller.py,单测新增primary隔离用例通过,定向回归绿,本分支,
+M013,音乐,增量搜索首批快速展示·后台收集·完成后仅自动重排一次（收集中不反复排序跳动）,已完成,P2,ui/panels/music_panel.py,离线夹具+定向回归绿,待实机观察,本分支,
+M014,音乐,JS插件导入失败回退本次新增文件（不删既有插件）+导入前第三方来源/运行风险提醒（受控体系不变）,已完成,P1,online/sources/js_source.py/ui/panels/settings_panel.py,单测+UI7通过,离线夹具桥接,本分支,
+M015,音乐,播放/下载音质偏好独立持久化；显式选择音质资源不可用提示失败不静默降级；大小不可靠显未知不编造,已完成,P2,playback_quality.py/downloader.py/download_options_dialog.py,定向回归绿,待实机复核,本分支,

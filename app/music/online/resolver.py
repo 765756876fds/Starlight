@@ -83,18 +83,9 @@ def _kw_bonus(name: str) -> int:
     return 0 if ("kw" in n or "酷我" in n) else 1
 
 
-def _pick_candidates(all_tracks, manager):
-    """候选排序：同一录音（标题+歌手归一）合并为一组；不同版本（翻唱/伴奏/Live/
-    不同录音）保留为后备候选，不丢弃。
-
-    - 首选组 = 首条结果所在组（保留"搜到啥播啥"的相关性语义，不全局抢音质）；
-      组内按 (音质降序, 耗时升序, 酷我优先, 原顺序) 择优排序一次。
-    - 其余版本组按首次出现顺序附后，组内保持原顺序，不再跨组反复重排
-      （后台收集完成后只自动择优排序一次）。
-    - 调用方逐个试 get_play_url（failover），首选组优先，其他版本兜底。
-    """
-    if not all_tracks:
-        return []
+def _group_tracks(all_tracks):
+    """按 标题|歌手 归一化分组。返回 (groups, order)：
+    groups[key] = [(原序号, track), ...]；order 为组首次出现顺序。"""
     groups: dict[str, list] = {}
     order: list[str] = []
     for idx, r in enumerate(all_tracks):
@@ -103,28 +94,61 @@ def _pick_candidates(all_tracks, manager):
             groups[key] = []
             order.append(key)
         groups[key].append((idx, r))
-    first_key = order[0]
+    return groups, order
 
+
+def _sort_group(items, manager):
     def _lat(name):
         v = manager.get_latency(name) if hasattr(manager, "get_latency") else None
         return v if isinstance(v, (int, float)) else 99.0
 
-    def _sort_group(items):
-        items.sort(key=lambda t: (-_quality_score(t[1].source_name, t[1].extra.get("_raw")),
-                                  _lat(t[1].source_name),
-                                  _kw_bonus(t[1].source_name),
-                                  t[0]))
+    items.sort(key=lambda t: (-_quality_score(t[1].source_name, t[1].extra.get("_raw")),
+                              _lat(t[1].source_name),
+                              _kw_bonus(t[1].source_name),
+                              t[0]))
 
-    _sort_group(groups[first_key])
+
+def _pick_candidates(all_tracks, manager):
+    """平铺候选（供界面展示 / 用户手动点选）：同一录音（标题+歌手归一）合并为一组；
+    不同版本（翻唱/伴奏/Live/不同歌手/不同录音）全部保留，不丢弃。
+
+    - 首选组 = 首条结果所在组（保留"搜到啥播啥"的相关性语义，不全局抢音质）；
+      组内按 (音质降序, 耗时升序, 酷我优先, 原顺序) 择优排序一次。
+    - 其余版本组按首次出现顺序附后，组内保持原顺序，不再跨组反复重排
+      （后台收集完成后只自动择优排序一次）。
+
+    注意：这是"展示列表"，不是自动播放的 failover 顺序；自动播放请用
+    `_primary_candidates`，避免原唱资源失败后自动落到翻唱/伴奏。
+    """
+    if not all_tracks:
+        return []
+    groups, order = _group_tracks(all_tracks)
+    first_key = order[0]
+    _sort_group(groups[first_key], manager)
     picked = [t[1] for t in groups[first_key]]
     for key in order[1:]:
         picked.extend(t[1] for t in groups[key])
     return picked
 
 
+def _primary_candidates(all_tracks, manager):
+    """仅首选录音组（首条所在同录音）组内择优后的候选——供自动播放 failover。
+
+    同一录音的不同音源可在此组内自动择优、失败替换；翻唱 / 伴奏 / Live /
+    不同歌手 / 不同录音版本不在此列：原唱组全部拿不到可用地址时，不自动
+    跨版本播放，交由用户在界面手动选择其他版本。
+    """
+    if not all_tracks:
+        return []
+    groups, order = _group_tracks(all_tracks)
+    primary = list(groups[order[0]])
+    _sort_group(primary, manager)
+    return [t[1] for t in primary]
+
+
 def _pick_best(all_tracks, manager):
-    """首选（兼容旧接口）：候选列表第一个，无候选返回 None。"""
-    cands = _pick_candidates(all_tracks, manager)
+    """首选（兼容旧接口）：首选录音组择优后的第一条，无候选返回 None。"""
+    cands = _primary_candidates(all_tracks, manager)
     return cands[0] if cands else None
 
 
@@ -152,20 +176,27 @@ class OnlineResolver:
         return [t for tracks in online_dict.values() for t in tracks]
 
     def pick_candidates(self, all_tracks: list) -> list:
-        """候选排序（音质降序 → 耗时升序 → 酷我兜底），调用方逐个试 URL。"""
+        """平铺候选（界面展示 / 手动点选）：含全部版本，见 `_pick_candidates`。"""
         return _pick_candidates(all_tracks, self._manager)
 
+    def primary_candidates(self, all_tracks: list) -> list:
+        """首选录音组候选（自动播放 failover 用）：不跨翻唱/伴奏/异版本。"""
+        return _primary_candidates(all_tracks, self._manager)
+
     def resolve(self, query: str, limit_per_source: int = 5):
-        """完整管线：搜索 → 候选排序 → 逐个源试 get_play_url（failover）。
+        """完整管线：搜索 → 首选录音组内择优 → 组内逐个试 get_play_url（failover）。
+
+        只在同一录音的不同音源间替换；原唱组全部拿不到可用地址时返回 None，
+        不自动落到翻唱/伴奏/Live/异歌手版本。
 
         返回 {'url', 'track', 'play_result'}（首个拿到 URL 的候选），
-        无候选或全部失败返回 None。
+        无候选或首选组全部失败返回 None。
         """
         all_tracks = self.search_tracks(query, limit_per_source)
         if not all_tracks:
             logger.info("[Resolver] 搜索无结果: %s", query)
             return None
-        for cand in self.pick_candidates(all_tracks):
+        for cand in self.primary_candidates(all_tracks):
             play_result = (self._play_url or self._manager.get_play_url)(cand)
             if play_result and play_result.get("url"):
                 return {
@@ -173,5 +204,5 @@ class OnlineResolver:
                     "track": cand,
                     "play_result": play_result,
                 }
-        logger.warning("[Resolver] 全部候选均无播放 URL: %s", query)
+        logger.warning("[Resolver] 首选录音组均无播放 URL（其他版本未自动播放）: %s", query)
         return None

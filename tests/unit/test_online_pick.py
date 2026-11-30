@@ -4,7 +4,8 @@ import pytest
 pytestmark = pytest.mark.unit
 
 from app.music.controller import (
-    _kw_bonus, _normalize, _pick_best, _pick_candidates, _quality_score,
+    _kw_bonus, _normalize, _pick_best, _pick_candidates, _primary_candidates,
+    _quality_score,
 )
 from app.music.online.models import OnlineTrack
 
@@ -129,14 +130,36 @@ def test_pick_candidates_returns_sorted_list():
 
 
 def test_pick_candidates_keeps_other_version_as_fallback():
-    # 首选组（首条所在）排最前；不同版本/翻唱作为后备附后，不抢首选。
+    # 平铺候选（界面展示/手动点选）：首选组排最前；不同版本/翻唱附后保留，不丢弃。
     tracks = [
         _trk("kw", "晴天", "周杰伦", {"qualities": {"low": {}, "standard": {}}}),  # 首选组
         _trk("kg", "晴天", "晚风纯音", {"qualities": {"low": {}, "high": {}}}),    # 其他版本
     ]
     cands = _pick_candidates(tracks, FakeMgr())
     assert cands[0].artist == "周杰伦"            # 首选不被高音质翻唱抢走
-    assert [c.artist for c in cands] == ["周杰伦", "晚风纯音"]  # 其他版本保留为后备
+    assert [c.artist for c in cands] == ["周杰伦", "晚风纯音"]  # 其他版本保留供手动选择
+
+
+# ---------- _primary_candidates（自动播放 failover 仅限同录音首选组）----------
+
+def test_primary_candidates_excludes_other_versions():
+    # 自动 failover 只在同一录音的不同音源间替换；翻唱/伴奏/Live/异歌手版本
+    # 不在首选组内：原唱组拿不到地址时不自动落播这些版本。
+    tracks = [
+        _trk("kw", "晴天", "周杰伦", {"qualities": {"low": {}, "standard": {}}}),  # 首选组
+        _trk("kg", "晴天", "周杰伦", {"qualities": {"low": {}, "high": {}}}),       # 同录音另一音源
+        _trk("wy", "晴天 (伴奏)", "周杰伦", {"qualities": {"low": {}}}),            # 伴奏版本
+        _trk("tx", "晴天", "晚风纯音", {"qualities": {"low": {}, "high": {}}}),    # 异歌手翻唱
+    ]
+    primary = _primary_candidates(tracks, FakeMgr())
+    assert [c.source_name for c in primary] == ["kg", "kw"]
+    assert all(c.title == "晴天" and c.artist == "周杰伦" for c in primary)
+
+
+def test_primary_candidates_empty_and_single():
+    assert _primary_candidates([], FakeMgr()) == []
+    t = _trk("kw", "晴天", "周杰伦", None)
+    assert _primary_candidates([t], FakeMgr()) == [t]
 
 
 def test_pick_candidates_groups_same_recording_keeps_versions():

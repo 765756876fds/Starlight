@@ -221,6 +221,9 @@ def test_legacy_panel_shows_js_import_and_routes_install(qapp, tmp_path, monkeyp
                         lambda *_: (str(plugin), ""))
     monkeypatch.setattr("PySide6.QtWidgets.QInputDialog.getItem",
                         lambda *_, **__: ("MusicFree", True))
+    # 导入前第三方风险确认框：测试中直接确认
+    monkeypatch.setattr("app.ui.panels.settings_panel.glass_question",
+                        lambda *_, **__: True)
 
     panel = SettingsPanel(music=_Music())
     try:

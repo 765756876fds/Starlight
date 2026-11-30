@@ -52,7 +52,7 @@ from ..widgets.music_card_delegate import MusicCardDelegate, MusicCardRoles
 from ..widgets.music_queue_dialog import MusicQueueDialog
 from ..widgets.music_wheel import MusicWheelScroll
 from .music_search_order import rank_manual_search
-from .music_search_rows import resource_note, search_rows
+from .music_search_rows import RankedSearchRow, resource_note, search_rows
 from ...music.online.content_choices import group_tracks, resource_identity
 from ...music.online.search_resources import search_resources
 
@@ -274,6 +274,7 @@ class MusicPanel(QWidget):
         self._search_has_buffer = False
         self._search_mode = "relevance"
         self._search_heat_available = False
+        self._search_rank_done = False   # 本代际是否已在收集完成后自动重排一次
         self._search_pending_render = False
         self._active_search = None
         self._pending_search = None
@@ -1903,9 +1904,10 @@ class MusicPanel(QWidget):
         session = self._search_pages
         self._search_pending_render = False
         results = session.results()
-        self._on_search_done(results, display_query=session.keyword, paged=True)
         owner = self.cb_source.currentData()
         loading = session.loading(owner)
+        self._on_search_done(results, display_query=session.keyword,
+                             paged=True, loading=loading)
         errors = session.errors(owner)
         count = len(self._tracks_by_row)
         successful = bool(results.successful_sources if owner is None else owner in results.successful_sources)
@@ -2009,6 +2011,7 @@ class MusicPanel(QWidget):
                 self._search_pages = session
                 self._search_visible_limit = 30
                 self._search_mode = "relevance"
+                self._search_rank_done = False
                 self._search_pointer.until = 0.0
                 self.refresh_online_sources(include_discovery=False)
                 session.request()
@@ -2084,7 +2087,7 @@ class MusicPanel(QWidget):
         return "请重试或更换音源；若持续失败，请在设置中检查插件和网络"
 
     def _on_search_done(self, result: dict, search_generation=None, on_done=None,
-                        on_failed=None, *, display_query="", paged=False):
+                        on_failed=None, *, display_query="", paged=False, loading=False):
         if search_generation is not None and search_generation != self._search_generation:
             return
         self._last_online_result = result
@@ -2122,10 +2125,16 @@ class MusicPanel(QWidget):
             if collection is None or not source_filter or track.source_name == source_filter
             if not version_filter or any(mark in track.title.casefold() for mark in markers)
         ]
-        if display_query:
-            tracks_for_search = rank_manual_search(tracks_for_search, display_query)
-        groups = (group_tracks(tracks_for_search) if on_done is None and collection is None
-                  else [[track] for track in tracks_for_search])
+        # 后台收集中：首批按到达顺序快速展示，新增结果只追加、不反复重排跳动；
+        # 待收集完成后在完成分支自动重排一次（rank/group/search_rows）。
+        collecting = paged and loading and not self._search_rank_done
+        if not collecting:
+            if display_query:
+                tracks_for_search = rank_manual_search(tracks_for_search, display_query)
+            groups = (group_tracks(tracks_for_search) if on_done is None and collection is None
+                      else [[track] for track in tracks_for_search])
+        else:
+            groups = [[track] for track in tracks_for_search]
         notes = []
         if paged:
             prior = {resource_identity(track) or id(track) for track in old_rows}
@@ -2134,14 +2143,20 @@ class MusicPanel(QWidget):
                                   if (resource_identity(track) or id(track)) in prior), 0)
                 if preferred:
                     group.insert(0, group.pop(preferred))
-            ranked = search_rows(groups, self._search_mode)
-            self._search_heat_available = any(row.play_count is not None for row in ranked)
-            if self._search_mode == "heat" and not self._search_heat_available:
-                self._search_mode = "relevance"
+            if collecting:
+                # 收集中不做热度/体积重排，资源标注留空，完成重排后再补。
+                ranked = [RankedSearchRow(group, None, None, None) for group in groups]
+            else:
+                ranked = search_rows(groups, self._search_mode)
+                self._search_heat_available = any(row.play_count is not None for row in ranked)
+                if self._search_mode == "heat" and not self._search_heat_available:
+                    self._search_mode = "relevance"
             self._search_has_buffer = len(ranked) > self._search_visible_limit
             ranked = ranked[:self._search_visible_limit]
             groups = [row.tracks for row in ranked]
             notes = [resource_note(row, self._search_mode) for row in ranked]
+            if not collecting:
+                self._search_rank_done = True
         self._track_versions = groups
         tracks_for_search = [group[0] for group in groups]
         n = len(tracks_for_search)

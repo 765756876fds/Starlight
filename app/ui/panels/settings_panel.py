@@ -855,6 +855,17 @@ class SettingsPanel(QWidget):
         if not accepted:
             return
         kind_key = "lx" if kind.startswith("洛雪") else "musicfree"
+        # 简明来源与运行风险提醒：第三方 JS 脚本运行时可联网请求音源接口，
+        # 也可能读取本地信息；仅导入来源可靠、有权使用的插件。不关闭系统防护。
+        if not glass_question(
+            self,
+            "导入第三方 JS 插件",
+            "该插件为第三方脚本，运行时会联网请求音源接口，也可能读取本机信息。\n\n"
+            "请仅导入来源可靠、你有权使用的插件；来源不明、含卡密/代理或被安全软件"
+            "拦截的插件不要导入。导入后如异常，可在插件列表删除并自动回退本次文件。\n\n"
+            "确定继续导入？",
+        ):
+            return
         self._reloading = True
         if hasattr(self, "btn_import_plugin"):
             self.btn_import_plugin.setEnabled(False)

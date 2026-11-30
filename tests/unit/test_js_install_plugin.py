@@ -141,6 +141,27 @@ def test_install_reload_fail(tmp_path, monkeypatch):
     monkeypatch.setattr(s, "reload", lambda: False)
     out = s.install_plugin(str(src), "musicfree")
     assert out["ok"] is False
-    assert out["error"] == "reload-fail"
-    # 文件已落盘，仅 reload 失败
-    assert (mf_dir / "kw.js").exists()
+    assert out["error"].startswith("reload-fail")
+    # reload 失败：回退本次新增文件，不残留影响后续启动
+    assert not (mf_dir / "kw.js").exists()
+
+
+def test_install_reload_exception_rolls_back(tmp_path, monkeypatch):
+    """reload 抛异常时同样回退本次新增文件，不删除既有插件。"""
+    mf_dir, lx_dir = tmp_path / "mf", tmp_path / "lx"
+    mf_dir.mkdir()
+    lx_dir.mkdir()
+    # 既有插件保留：入口同名不覆盖，回退也不得删除
+    (mf_dir / "old.js").write_text("// old", encoding="utf-8")
+    src = _write_source(tmp_path, "kw.js")
+    s = _make_source(mf_dir, lx_dir)
+
+    def _boom():
+        raise RuntimeError("bridge down")
+
+    monkeypatch.setattr(s, "reload", _boom)
+    out = s.install_plugin(str(src), "musicfree")
+    assert out["ok"] is False
+    assert "回退" in out["error"]
+    assert not (mf_dir / "kw.js").exists()
+    assert (mf_dir / "old.js").exists()

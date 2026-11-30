@@ -533,11 +533,37 @@ class JSMusicSource(MusicSource):
             tmp.write_bytes(data)
             os.replace(tmp, target)
             print(f"[JSBridge] 导入插件: {target} ({kind})", flush=True)
-            ok = self.reload()
-            return {"ok": ok, "name": name, "file": str(target),
-                    "error": None if ok else "reload-fail"}
+            try:
+                ok = self.reload()
+            except Exception as e:
+                self._rollback_install(target)
+                return {"ok": False, "error": f"重载异常，已回退本次文件: {e}"}
+            if not ok:
+                self._rollback_install(target)
+                return {"ok": False, "error": "reload-fail: 新插件未通过重载，已回退本次文件"}
+            return {"ok": True, "name": name, "file": str(target), "error": None}
         except Exception as e:  # noqa: BLE001 - 导入失败回传 UI
             return {"ok": False, "error": str(e)}
+
+    def _rollback_install(self, target: Path) -> None:
+        """回退本次新导入的插件文件（仅限受控白名单目录）。
+
+        仅删除本次 install_plugin 新建的文件；既有用户插件在入口已按"同名不覆盖"
+        保护，不会被此处删除。残留 .tmp 一并清理。回退失败只记日志，不掩盖原始错误。
+        """
+        try:
+            allowed = {Path(self._mf_dir).resolve(), Path(self._lx_dir).resolve()}
+            real = target.resolve()
+            if not any(real.is_relative_to(d) for d in allowed):
+                return
+            if real.is_file():
+                os.remove(real)
+                print(f"[JSBridge] 回退导入的插件: {real}", flush=True)
+            tmp = target.with_suffix(target.suffix + ".tmp")
+            if tmp.is_file():
+                os.remove(tmp)
+        except OSError as e:
+            print(f"[JSBridge] 回退插件文件失败（需手动清理 {target}）: {e}", flush=True)
 
     def _parse_tracks(self, result: list) -> list[OnlineTrack]:
         out: list[OnlineTrack] = []
