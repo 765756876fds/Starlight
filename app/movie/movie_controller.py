@@ -203,6 +203,14 @@ class MovieController:
         self._ipc_fail_streak = 0
         self._mpv_start_ts = time.time()
         self._ipc_recover_triggered = False
+        # Read-only playback telemetry collector (phase 1); lazily created on
+        # session start. It never sends a player command or launches a second mpv.
+        self._telemetry = None
+        # Phase 2: background clarity probe state. The worker is lazily created;
+        # results are kept per candidate key so a stale probe never covers a
+        # movie/line switch. No cross-source merging happens here.
+        self._clarity_worker = None
+        self._clarity = {"gen": 0, "report": None, "key": None, "option": None}
         self._subscribe()
         self._register_commands()
 
@@ -782,9 +790,12 @@ class MovieController:
             evidence.observe(source, receipt.media_tag, state == "started")
 
     @_serialized_media
-    def play(self, item, index=None, *, _ui_cancel=None):
+    def play(self, item, index=None, *, _ui_cancel=None,
+             quality_uri=None, quality_option=None):
         """播电影：启动视频 mpv 播指定集，确认实际起播后再暂停音乐。
         index=None → 取 first_url（现状不变）；index=N → 取第 N 集 URL。失败返回 False。
+        quality_uri/quality_option: phase-2 selected rendition from the same
+        master playlist; the rendition address replaces the default episode URL.
         内嵌：embed 开且有播放窗口注入 winId → mpv --wid 渲染进 Qt 容器；
         否则（embed 关 / 窗口未建）→ 独立 mpv 窗口（现状，安全回退）。"""
         if (not isinstance(item, dict) or getattr(self, "_media_voice_closed", False)
@@ -821,6 +832,33 @@ class MovieController:
         elif eps:
             idx = 0
             url = eps[0][1]
+        # Same-source rendition switch: keep the playing position and pause state
+        # instead of restarting from zero. Matched by candidate tag (the UI may
+        # hold a copied item dict, so object identity is not reliable). A fresh
+        # load uses the normal path.
+        same_session = False
+        if quality_uri and self._current is not None:
+            try:
+                same_session = (
+                    self.playback_candidate_tag(self._current, self._current_index or 0)
+                    == self.playback_candidate_tag(item, idx))
+            except Exception:
+                same_session = False
+        resume_pos = None
+        resume_pause = None
+        if same_session:
+            try:
+                pos = self.get_position()
+                if isinstance(pos, (int, float)) and pos > 1:
+                    resume_pos = float(pos)
+                paused = self.mpv.get_property("pause", timeout=.2)
+                resume_pause = bool(paused) if isinstance(paused, bool) else None
+            except Exception:
+                resume_pos, resume_pause = None, None
+        if quality_uri:
+            # Selected rendition from the same master playlist replaces the
+            # default episode URL. No transcoding is performed here.
+            url = quality_uri
         if not url:
             return self._play_feedback(item, index, "no_address", "该来源未提供播放地址，请选择其他候选。")
         self._play_intent_ns = time.perf_counter_ns()
@@ -870,6 +908,9 @@ class MovieController:
                         self.mpv.set_property("pause", False)
                     return False
             self._quality_transition(suspend=True)
+            # transition rebuilds the clarity state; re-attach the chosen tier
+            # so post-playback verification can compare it against measured dims.
+            self._clarity["option"] = quality_option
             requested_at = time.monotonic()
             resp = self.mpv.loadfile(url)
         except Exception as e:
@@ -888,10 +929,11 @@ class MovieController:
             if restore_playing:
                 self.mpv.set_property("pause", False)
             return self._play_feedback(item, index, "load_rejected", "播放器拒绝加载该地址，请选择其他候选。", media_url=url)
-        # 确保新视频开始播放（不继承之前的暂停状态）
-        self.mpv.set_property("pause", False)
+        # 确保新视频开始播放；同源变体切换保留原暂停状态，其余路径照常起播。
+        keep_paused = same_session and resume_pause is True
+        self.mpv.set_property("pause", True if keep_paused else False)
         try:
-            self.mpv._properties["pause"] = False
+            self.mpv._properties["pause"] = keep_paused
         except Exception:
             pass
         if self._discard_cancelled_ui_load(_ui_cancel):
@@ -910,10 +952,14 @@ class MovieController:
         self._history_recorded_gen = None
         self._film_last_sample = None
         self._film_saved_at = 0
-        position = item.get("_resume_position")
-        self._resume_pending = ((self._playback_gen, self._current_index, float(position), 0) if not item.get("local_file")
-                                and type(position) in (int, float) and position > 0 else None)
-        self._write_state(playing=_ui_cancel is None, paused=False)
+        if same_session and resume_pos is not None:
+            # Re-seek the same movie at the pre-switch position after load.
+            self._resume_pending = (self._playback_gen, self._current_index, resume_pos, 0)
+        else:
+            position = item.get("_resume_position")
+            self._resume_pending = ((self._playback_gen, self._current_index, float(position), 0) if not item.get("local_file")
+                                    and type(position) in (int, float) and position > 0 else None)
+        self._write_state(playing=_ui_cancel is None, paused=keep_paused)
         self._pending_local_subtitle = None
         if item.get("local_file"):
             self._load_local_subtitle(str(url))
@@ -921,6 +967,13 @@ class MovieController:
         self._start_playback_diagnostics(mode, item.get("_source"), media_url=str(url),
                                          requested_at=requested_at)
         self._play_feedback(item, idx, "accepted", media_url=url)  # loadfile accepted is not decoded playback.
+        # Background clarity probe after the session transition completed, so
+        # the transition's cancel cannot abort it. Non-blocking; a stale result
+        # is dropped by the candidate key / worker generation check.
+        try:
+            self.probe_clarity(item, idx)
+        except Exception:
+            pass
         return True
 
     def _discard_cancelled_ui_load(self, cancel):
@@ -1267,6 +1320,173 @@ class MovieController:
                                          requested_at=requested_at)
         return True
 
+    def _start_telemetry(self, pipe, process, source=None, advertised=None):
+        """Attach the read-only telemetry collector to the accepted session.
+
+        Pure observation: no player command, no second mpv instance, no UI work.
+        Any collector failure is logged and isolated; playback is unaffected.
+        """
+        try:
+            import weakref
+            from .playback_telemetry import TelemetryMonitor
+            monitor = getattr(self, "_telemetry", None)
+            if monitor is None:
+                monitor = TelemetryMonitor(interval=1.0)
+            owner = weakref.ref(self)
+            generation = self._playback_gen
+            index = getattr(self, "_current_index", None)
+
+            def current():
+                controller = owner()
+                return (controller is not None
+                        and not getattr(controller, "_media_voice_closed", False)
+                        and controller._playback_gen == generation
+                        and getattr(controller, "_current_index", None) == index
+                        and getattr(controller.mpv, "_process", None) is process
+                        and process.poll() is None)
+
+            monitor.start(pipe, generation, current, source=source,
+                          advertised=advertised)
+            self._telemetry = monitor
+        except Exception as error:
+            logger.warning(f"[MovieTelemetry] unavailable type={type(error).__name__}")
+
+    def playback_telemetry(self):
+        """Non-blocking read-only snapshot for diagnostics / later recommendations."""
+        monitor = getattr(self, "_telemetry", None)
+        if monitor is None:
+            return None
+        try:
+            return monitor.snapshot()
+        except Exception:
+            return None
+
+    # ---- phase 2: pre-play clarity identification & quality selection ----
+
+    def _resolve_play_url(self, item, index) -> str:
+        """Same address resolution as ``play()``; reused by the clarity probe."""
+        if not isinstance(item, dict):
+            return ""
+        url = item.get("first_url") or ""
+        eps = self.episodes(item)
+        if index is not None and 0 <= index < len(eps):
+            url = eps[index][1]
+        elif eps:
+            url = eps[0][1]
+        return url or ""
+
+    def _get_clarity_worker(self):
+        if self._clarity_worker is None:
+            from .clarity_worker import ClarityWorker
+            self._clarity_worker = ClarityWorker()
+        return self._clarity_worker
+
+    def probe_clarity(self, item, index):
+        """Probe available qualities for this movie/line in the background.
+
+        Does not block playback, does not switch line or transcode. Results are
+        stored under the candidate key; a probe that finishes after the user
+        switched movie/line is discarded by the worker generation check.
+        """
+        if not isinstance(item, dict):
+            return
+        url = self._resolve_play_url(item, index)
+        if not url:
+            return
+        key = self.playback_candidate_tag(item, index)
+        state = self._clarity
+        state["key"] = key
+        state["report"] = None
+        # The chosen tier (quality_option) is owned by play(); the probe must
+        # not clear it. cancel_clarity resets the whole state on switch/close.
+
+        def on_result(gen, report):
+            current = self._clarity
+            if current["key"] != key:
+                return  # stale movie/line: keep the newer request's state
+            current["gen"] = gen
+            current["report"] = report
+
+        try:
+            self._get_clarity_worker().request(url, on_result)
+        except Exception:
+            logger.warning("[MovieClarity] probe start failed")
+
+    def clarity_report(self, item, index):
+        """Latest clarity report for this candidate, or None if stale/absent."""
+        if not isinstance(item, dict):
+            return None
+        state = self._clarity
+        if state["key"] != self.playback_candidate_tag(item, index):
+            return None
+        return state["report"]
+
+    def cancel_clarity(self):
+        """Invalidate in-flight probes on movie/line switch or close."""
+        worker = getattr(self, "_clarity_worker", None)
+        if worker is not None:
+            try:
+                worker.cancel()
+            except Exception:
+                pass
+        self._clarity = {"gen": 0, "report": None, "key": None, "option": None}
+
+    @staticmethod
+    def _valid_dimension(value) -> int | None:
+        """Accept only a positive real size; ``unknown``/None/0 are rejected."""
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return None
+        return number if number > 0 else None
+
+    def _read_live_video_dims(self) -> tuple[int, int] | None:
+        """On-demand direct MPV property read for quality verification.
+
+        Reuses the existing ``video-params`` read; no second monitor thread and
+        no extra event pipe are started just for this check.
+        """
+        try:
+            params = self.mpv.get_video_params() or {}
+            w = self._valid_dimension(params.get("w"))
+            h = self._valid_dimension(params.get("h"))
+            if w and h:
+                return w, h
+        except Exception:
+            pass
+        return None
+
+    def verify_played_quality(self, option) -> dict:
+        """Cross-check the actually rendered resolution against the chosen option.
+
+        Prefers the phase-1 telemetry snapshot; when diagnostics are off and no
+        monitor is attached, falls back to a direct MPV ``video-params`` read.
+        A mismatch is reported honestly; the chosen tier is never silently
+        promoted to what actually played. A missing ``unknown`` string is never
+        treated as a real dimension.
+        """
+        selected = option.label if option is not None else None
+        selected_dims = (option.width, option.height) if option is not None else (None, None)
+        actual = None
+        source = None
+        snap = self.playback_telemetry()
+        if snap is not None:
+            media = snap.get("media") or {}
+            w = self._valid_dimension(media.get("video_width"))
+            h = self._valid_dimension(media.get("video_height"))
+            if w and h:
+                actual, source = (w, h), "telemetry"
+        if actual is None:
+            live = self._read_live_video_dims()
+            if live is not None:
+                actual, source = live, "live"
+        if actual is None:
+            return {"matched": None, "actual": None, "selected": selected,
+                    "selected_dims": selected_dims, "note": "实测分辨率不可读"}
+        matched = bool(option) and option.matches_dimensions(actual[0], actual[1])
+        return {"matched": matched, "actual": actual, "selected": selected,
+                "selected_dims": selected_dims, "source": source}
+
     def _start_playback_diagnostics(self, mode, source=None, *, media_url=None,
                                     requested_at=None, _origin_hint=None):
         """Explicit opt-in observer; no UI-thread IPC and no player commands."""
@@ -1292,6 +1512,13 @@ class MovieController:
                 getattr(self, "_current_index", None), process,
             )
             quality = self.source_quality_trial_enabled() and origin is not None
+            # Telemetry shares the existing diagnostics/quality opt-in. In this
+            # phase there is no UI surface and no scheduling consumer, so when
+            # both are off the collector is not attached: no resident 1s sampler
+            # thread and no extra event pipe. If telemetry later becomes a
+            # standalone always-on base layer it will get its own config switch.
+            if diagnostic or quality:
+                self._start_telemetry(pipe, process, source)
             if not diagnostic and not quality:
                 return
             import json
@@ -1352,9 +1579,13 @@ class MovieController:
         self._switch_control_revision = getattr(self, "_switch_control_revision", 0) + 1
         if suspend:
             self._source_quality_context = None
+            self.cancel_clarity()
         monitor = getattr(self, "_playback_monitor", None)
         if monitor is not None:
             monitor.interrupt(suspend=suspend)
+        telemetry = getattr(self, "_telemetry", None)
+        if telemetry is not None:
+            telemetry.interrupt(suspend=suspend)
 
     def source_quality_trial_enabled(self):
         if getattr(self, "_media_voice_closed", False):
@@ -2089,6 +2320,10 @@ class MovieController:
         monitor = getattr(self, "_playback_monitor", None)
         if monitor is not None:
             monitor.close()
+        telemetry = getattr(self, "_telemetry", None)
+        if telemetry is not None:
+            telemetry.close()
+        self.cancel_clarity()
         worker = getattr(self, "_ownership_worker", None)
         if worker is not None and worker is not threading.current_thread() and worker.ident is not None:
             worker.join(.25)
