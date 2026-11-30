@@ -41,6 +41,13 @@ _STRONG_ETAG = re.compile(r'"[!#-~]{0,256}"')
 _RESOURCE_KEY = re.compile(r"[0-9a-f]{64}")
 _TRANSITION = tuple(ipaddress.ip_network(network) for network in
                     ("64:ff9b::/96", "64:ff9b:1::/48", "2001::/32", "2002::/16"))
+# Clash/mihomo 默认 fake-ip 池：198.18.0.0/15 为 RFC2544 benchmarking 段，
+# 2001:2::/48 为实测 IPv6 映射前缀。这些地址不是内网服务监听目标，只在本地
+# 透明代理（TUN/fake-ip）环境把域名映射到隧道；解析到该池时不判内网、不钉死
+# 数字地址，回退系统栈连接（保留域名供 SNI/Host/证书校验）。其余私有/环回/
+# 链路本地/组播/过渡段拒绝规则不变，不整体放开保留地址空间。
+_FAKEIP_V4 = ipaddress.ip_network("198.18.0.0/15")
+_FAKEIP_V6 = ipaddress.ip_network("2001:2::/48")
 
 
 @dataclass(frozen=True)
@@ -80,6 +87,17 @@ class ProbeEvidence:
         return self.bitrate
 
 
+def _is_fakeip_ip(address):
+    """Clash/mihomo fake-ip 本地代理映射段（窄前缀，非内网目标）。"""
+    if "%" in address:
+        return False
+    try:
+        target = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return target in _FAKEIP_V4 or target in _FAKEIP_V6
+
+
 def _is_allowed_ip(address):
     """Only globally routed unicast addresses. Reject embedded transport routes."""
     if "%" in address:
@@ -101,7 +119,9 @@ def _target(value, *, authorization=None):
         raise DownloadTransportError("source_scope")
     url = parse_remote_url(value) if authorization is None else authorization.target(value)
     if aiohttp.helpers.is_ip_address(url.raw_host) and not _is_allowed_ip(url.raw_host):
-        if authorization is None or not authorization.local_allowed(url):
+        if _is_fakeip_ip(url.raw_host):
+            pass  # 本地透明代理映射段，回退系统连接
+        elif authorization is None or not authorization.local_allowed(url):
             raise DownloadTransportError("blocked_target")
     return url
 
@@ -126,10 +146,24 @@ class _PublicResolver(aiohttp.abc.AbstractResolver):
         answers = await asyncio.wrap_future(lookup)
         if self._authorization is not None:
             self._authorization.require_active()
-        if not answers or any(not _is_allowed_ip(item[4][0]) for item in answers):
+        if not answers:
             raise DownloadTransportError("blocked_target")
-        # The connector uses these numeric addresses directly, keeping the
-        # original URL host for HTTP Host, SNI and certificate validation.
+
+        kinds = set()
+        for _, _, _, _, sockaddr in answers:
+            ip = sockaddr[0]
+            if _is_allowed_ip(ip):
+                kinds.add("global")
+            elif _is_fakeip_ip(ip):
+                kinds.add("fakeip")
+            else:
+                kinds.add("blocked")
+        if "blocked" in kinds:
+            raise DownloadTransportError("blocked_target")
+
+        # 公网与 fake-ip 答案都由连接器直连数字地址：TUN/fake-ip 环境下内核按
+        # fake-ip 保留段透明路由到代理隧道；原始域名仍用于 Host/SNI/证书校验，
+        # 不回传域名，避免与指定 family 在 Windows 连接器上产生 WSAEINVAL。
         return [
             {"hostname": host, "host": sockaddr[0], "port": sockaddr[1],
              "family": af, "proto": proto, "flags": socket.AI_NUMERICHOST}

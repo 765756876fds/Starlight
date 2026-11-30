@@ -14,6 +14,7 @@
 - 降级：无歌词 → "暂无歌词"占位；同步/加载异常不影响播放；配置读取失败 → 默认值
 """
 import bisect
+import logging
 import math
 import threading
 
@@ -36,6 +37,7 @@ _W = 640          # 窗口宽
 _FONT_SIZE = 24   # 默认字号
 _COLOR_CUR_HEX = "#FAB446"  # 默认当前行颜色（橙）
 _PLACEHOLDER = "♪ 暂无歌词"
+logger = logging.getLogger(__name__)
 
 
 class LyricsWindow(QWidget):
@@ -369,6 +371,7 @@ class LyricsWindow(QWidget):
         try:
             mgr = getattr(self._controller, "online_manager", None)
             if mgr is None:
+                logger.warning("lyric fetch: online_manager 不可用, title=%s", snapshot.get("title"))
                 return None
             from ...music.online.models import OnlineTrack
             track = OnlineTrack(
@@ -382,8 +385,15 @@ class LyricsWindow(QWidget):
                 extra=snapshot["extra"],
                 authorization_plugin=snapshot.get("authorization_plugin"),
             )
-            return mgr.get_lyric(track)
-        except Exception:
+            result = mgr.get_lyric(track)
+            logger.info("lyric fetch: source=%s track=%s title=%s extra_keys=%s len=%d",
+                        track.source_name, track.track_id, track.title,
+                        sorted((track.extra or {}).keys()), len(result or ""))
+            return result
+        except Exception as exc:
+            logger.warning("lyric fetch 异常: source=%s track=%s err=%r",
+                           snapshot.get("source_name"), snapshot.get("track_id"), exc,
+                           exc_info=exc)
             return None
 
     @Slot(object, object, object)

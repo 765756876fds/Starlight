@@ -183,7 +183,7 @@ class DownloadTasksPane(QWidget):
 
     def _retry(self):
         self._operate("retry", {"failed"})
-        for key in self._eligible({"fail"}):
+        for key in self._eligible({"failed"}):
             self.retry_requested.emit(key)
 
     def _sync_action(self, *_):

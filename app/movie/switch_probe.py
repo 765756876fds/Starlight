@@ -15,6 +15,15 @@ MAX_PACKED_SEGMENTS = 512  # A single TS object; still subject to the shared byt
 MAX_SEGMENTS = 24
 MANIFEST_BYTES = 32 * 1024
 
+# Clash/mihomo fake-ip 本地代理映射段（窄前缀）：非内网服务目标，透明代理环境
+# 下允许通过；私有/环回/链路本地/组播等其余非全球地址仍拒绝。
+_FAKEIP_V4 = ipaddress.ip_network("198.18.0.0/15")
+_FAKEIP_V6 = ipaddress.ip_network("2001:2::/48")
+
+
+def _is_fakeip(ip):
+    return ip in _FAKEIP_V4 or ip in _FAKEIP_V6
+
 
 class ProbeRejected(ValueError):
     """Enumerated diagnostics safe to return from the probe worker."""
@@ -129,7 +138,7 @@ def verify(payload):
         if pool is None:
             addresses = [ipaddress.ip_address(addr[4][0])
                          for addr in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
-            if not addresses or not all(ip.is_global or (loopback and ip.is_loopback) for ip in addresses):
+            if not addresses or not all(ip.is_global or _is_fakeip(ip) or (loopback and ip.is_loopback) for ip in addresses):
                 raise ProbeRejected("unsupported_origin")
             ip = str(addresses[0])  # Numeric destination pins the DNS check to the actual connection.
             pool = (urllib3.HTTPSConnectionPool(ip, port, cert_reqs="CERT_REQUIRED",

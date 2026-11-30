@@ -3605,7 +3605,7 @@ class MusicPanel(QWidget):
     @Slot(str)
     def _retry_download(self, key):
         task = self._download_tasks.get(key)
-        if task and task["state"] == "fail":
+        if task and task["state"] == "failed":
             self._on_download_song(task["song"], options=task["options"])
 
     def _on_download_song(self, song, *, options=None):

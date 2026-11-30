@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Queue
+import asyncio
 import socket
 import threading
 import time
@@ -308,3 +309,45 @@ def test_cancelling_cover_closes_the_connection(local_http):
         with pytest.raises(InterruptedError):
             result.result(timeout=1)
         assert disconnected.wait(1)
+
+
+def _gai(answers):
+    def resolve(host, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM,
+                proto=socket.IPPROTO_TCP):
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "",
+                 (ip, port)) for ip in answers]
+    return resolve
+
+
+def test_fakeip_address_classification():
+    for ip in ("198.18.0.1", "198.19.255.255", "2001:2::a1"):
+        assert probe._is_fakeip_ip(ip)
+    for ip in ("10.0.0.1", "172.16.0.1", "192.168.1.1", "127.0.0.1",
+               "169.254.1.1", "224.0.0.1", "fd00::1", "fe80::1", "8.8.8.8"):
+        assert not probe._is_fakeip_ip(ip)
+
+
+def test_resolver_passes_fakeip_and_pins_numeric_address(monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", _gai(["198.18.0.7", "198.18.0.9"]))
+    resolver = probe._PublicResolver()
+    entries = asyncio.run(resolver.resolve("stream.example.com", 443))
+    assert len(entries) == 2
+    for entry, numeric in zip(entries, ["198.18.0.7", "198.18.0.9"]):
+        assert entry["hostname"] == "stream.example.com"
+        assert entry["host"] == numeric
+        assert entry["flags"] == socket.AI_NUMERICHOST
+
+
+def test_resolver_rejects_mixed_fakeip_and_loopback(monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", _gai(["198.18.0.7", "127.0.0.1"]))
+    resolver = probe._PublicResolver()
+    with pytest.raises(probe.DownloadTransportError, match="blocked_target"):
+        asyncio.run(resolver.resolve("stream.example.com", 443))
+
+
+def test_resolver_numeric_pin_stays_for_global_answers(monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", _gai(["8.8.8.8"]))
+    resolver = probe._PublicResolver()
+    entries = asyncio.run(resolver.resolve("stream.example.com", 443))
+    assert entries[0]["host"] == "8.8.8.8"
+    assert entries[0]["flags"] == socket.AI_NUMERICHOST

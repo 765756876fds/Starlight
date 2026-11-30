@@ -46,6 +46,26 @@ def compare_versions(a, b):
     return 0
 
 
+_EMPTY_URL_TOKENS = frozenset({"", "none", "null", "undefined"})
+
+
+def _clean_media_url(value):
+    """归一上游回包里的伪空媒体地址。
+
+    部分公益网关在无可用地址时把 url 字段回成字面量 "None"/"null"/"undefined"，
+    若直接送进受信解析会被判 blocked_target 起播失败。这里在 Python 边界统一
+    识别：非字符串、空白、伪空标记或非 http(s) 一律归为 None；合法地址原样返回。
+    """
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if candidate.lower() in _EMPTY_URL_TOKENS:
+        return None
+    if not (candidate.startswith("http://") or candidate.startswith("https://")):
+        return None
+    return candidate
+
+
 class JSMusicSource(MusicSource):
     name = "js_bridge"
     display_name = "JS 音源桥接"
@@ -744,7 +764,8 @@ class JSMusicSource(MusicSource):
 
     def get_download_rendition(self, track, native_tier, *, timeout=2.0):
         import math
-        if native_tier not in {key for _, key in self.download_tiers(track)}:
+        tiers = self.download_tiers(track)
+        if native_tier not in {key for _, key in tiers}:
             return None
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
             return None
@@ -759,9 +780,12 @@ class JSMusicSource(MusicSource):
             "raw_item": extra.get("_raw"),
             "timeout_ms": max(1, min(6500, int((timeout - .05) * 1000))),
         }, timeout=timeout, process=process)
-        if (self._proc is not process or not isinstance(response, dict)
-                or not isinstance(response.get("url"), str) or not response["url"].strip()):
+        if self._proc is not process or not isinstance(response, dict):
             return None
+        clean_url = _clean_media_url(response.get("url"))
+        if clean_url is None:
+            return None
+        response["url"] = clean_url
         return response
 
     def get_playback_rendition(self, track, preference):
@@ -773,7 +797,9 @@ class JSMusicSource(MusicSource):
         extra = track.extra if isinstance(track.extra, dict) else {}
         response = self._call("getUrl", {"source": track.source_name, "track_id": track.track_id,
                               "raw_item": extra.get("_raw"), "playback_qualities": list(order)})
-        return response if isinstance(response, dict) and response.get("url") else None
+        if not isinstance(response, dict) or _clean_media_url(response.get("url")) is None:
+            return None
+        return response
 
     def get_play_url(self, track: OnlineTrack, quality: str = "high") -> dict | None:
         print(f"[getUrl] -> {track.source_name} track_id={track.track_id}", flush=True)
@@ -787,9 +813,12 @@ class JSMusicSource(MusicSource):
         print(f"[getUrl] <- {track.source_name} raw={None if r is None else 'dict'}", flush=True)
         if not r:
             return None
+        clean_url = _clean_media_url(r.get("url"))
+        if clean_url is None:
+            return None
         # 返回 dict（url + 插件透传的 headers），供播放链按需设置 http-header-fields
         return {
-            "url": r.get("url"),
+            "url": clean_url,
             "headers": r.get("headers") or None,
             **({"quality": r["quality"]} if isinstance(r.get("quality"), str) else {}),
             **({"playback_metadata": r["playback_metadata"]} if isinstance(r.get("playback_metadata"), dict) else {}),

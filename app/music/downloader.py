@@ -41,6 +41,13 @@ from .download_selection import CONTAINERS, LOSSLESS_CODECS, TIER_ORDER, Downloa
 
 _EXT_HINTS = (".flac", ".mp3", ".m4a", ".ogg", ".wav", ".ape")
 log = logging.getLogger(__name__)
+
+def _trace(msg):
+    if isinstance(msg, BaseException):
+        log.warning("download candidate rejected: %s", msg, exc_info=msg)
+    else:
+        log.info("%s", msg)
+
 DEFAULT_DOWNLOAD_OPTIONS = dict(quality="best", lyrics=True, cover=True, metadata=True, allow_fallback=True)
 PROBE_SECONDS = 8.0
 PROBE_BYTES = 64 * 1024
@@ -679,6 +686,10 @@ class DownloadManager:
                             or (not options["allow_fallback"] and not choice
                                 and not self._meets_declared_floor(offer.priority, info))):
                         rejected_format = True
+                        _trace(f"rejected-format native={option.native} ext={info.get('extension')} "
+                               f"quality={info.get('quality')} score={info.get('score')} "
+                               f"opt_format={options.get('format')} opt_vq={options.get('verified_quality')} "
+                               f"q={options['quality']} allow_fb={options['allow_fallback']}")
                         continue
                     if best is None or tuple(info["score"]) > tuple(best[2]["score"]):
                         if best:
@@ -694,8 +705,12 @@ class DownloadManager:
                 except DownloadTransportError as exc:
                     last_failure = "音频传输不完整" if exc.reason in {"invalid_range", "empty_or_incomplete"} else "下载连接暂不可用"
                     log.info("download candidate unavailable reason=%s", exc.reason)
+                    _trace(f"transport-error reason={exc.reason} native={getattr(option,'native',None)} msg={exc}")
                 except Exception as exc:
-                    log.warning("download candidate rejected type=%s", type(exc).__name__)
+                    log.warning("download candidate rejected type=%s track=%s native=%s message=%s",
+                                type(exc).__name__, getattr(track, "source_name", None),
+                                getattr(option, "native", None), str(exc))
+                    _trace(exc)
                 finally:
                     if part:
                         self._forget_prepared(task, receipt)
@@ -991,6 +1006,7 @@ class DownloadManager:
                 self._persist(task)
             return part, info, completed
         except BaseException as exc:
+            _trace(f"fetch-exit type={type(exc).__name__} msg={exc}")
             if (not self._stopping() and not isinstance(exc, DownloadTransportError)):
                 self._clear_partial(task)
             raise
@@ -1174,6 +1190,8 @@ class DownloadManager:
         plans = self._request_plan(tracks, options or DEFAULT_DOWNLOAD_OPTIONS, choice)
         seen, offers = set(), []
         expected_priority = max((item[1] for item in plans if item[2]), default=0)
+        _trace(f"discover enter tracks={len(tracks)} plans={len(plans)} "
+               f"natives={[p[5] for p in plans]}")
         probing = 0
         for _, priority, hint, track, tier, native in plans[:MAX_RESOLUTIONS]:
             remaining = deadline - time.monotonic()
@@ -1181,22 +1199,26 @@ class DownloadManager:
                 break
             result = self._resolve_rendition(track, native, min(1.2, remaining))
             if not result or not isinstance(result.get("url"), str) or not result["url"]:
+                _trace(f"discover no-url native={native} result={str(result)[:140]}")
                 continue
             headers = result.get("headers") or {}
             grant = result.get("_authorization")
             if grant is None:
                 if self._managed_online_track(track):
+                    _trace(f"discover managed-skip native={native}")
                     continue
                 dedup = result["url"], tuple(sorted((str(k), str(v)) for k, v in headers.items()))
                 scope = {}
             else:
                 from .online.source_authority import AuthorizedResource, DownloadTransportError
                 if not isinstance(grant, AuthorizedResource):
+                    _trace(f"discover grant-type native={native}")
                     continue
                 try:
                     grant.check_owner(track.source_name, str(track.track_id))
                     grant.check("download", result["url"])
-                except DownloadTransportError:
+                except DownloadTransportError as ge:
+                    _trace(f"discover auth-deny native={native} msg={ge}")
                     continue
                 dedup = (grant.lease, grant.resource_id, result["url"], tuple(sorted(grant.headers.items())))
                 scope = {"authorization": grant}
@@ -1225,6 +1247,9 @@ class DownloadManager:
                     proof = probe_download(result["url"], result.get("headers"), timeout=min(1.3, remaining),
                                            max_bytes=min(8192, remaining_bytes), cancelled=cancelled, **scope)
                     remaining_bytes -= proof.bytes_read
+            _trace(f"discover probe native={native} avail={proof.available} status={proof.http_status} "
+                   f"reason={proof.reason} container={proof.container} bytes={proof.bytes_read} "
+                   f"host={result['url'].split('/')[2] if '//' in result['url'] else 'NA'}")
             if (proof.available is False or proof.reason in {
                     "invalid_url", "blocked_target", "blocked_redirect", "invalid_redirect", "redirect_limit"
                 } or proof.reason.startswith("source_") or (menu and proof.available is not True)):
