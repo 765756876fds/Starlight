@@ -84,28 +84,42 @@ def _kw_bonus(name: str) -> int:
 
 
 def _pick_candidates(all_tracks, manager):
-    """首选组（同一首歌）内按 (音质降序, 耗时升序, 酷我优先, 原顺序) 排序的
-    候选列表——调用方逐个试 get_play_url，直到拿到 URL（failover）。
-    组间取"首个 source 第一条"所在组（保留原"搜到啥播啥"的相关性语义，
-    不全局抢音质）。"""
+    """候选排序：同一录音（标题+歌手归一）合并为一组；不同版本（翻唱/伴奏/Live/
+    不同录音）保留为后备候选，不丢弃。
+
+    - 首选组 = 首条结果所在组（保留"搜到啥播啥"的相关性语义，不全局抢音质）；
+      组内按 (音质降序, 耗时升序, 酷我优先, 原顺序) 择优排序一次。
+    - 其余版本组按首次出现顺序附后，组内保持原顺序，不再跨组反复重排
+      （后台收集完成后只自动择优排序一次）。
+    - 调用方逐个试 get_play_url（failover），首选组优先，其他版本兜底。
+    """
     if not all_tracks:
         return []
-    groups = {}
+    groups: dict[str, list] = {}
+    order: list[str] = []
     for idx, r in enumerate(all_tracks):
         key = _normalize(r.title) + "|" + _normalize(r.artist)
-        groups.setdefault(key, []).append((idx, r))
-    # 首选组 = 首个 source 第一条所在组（原行为 all_tracks[0] 的歌，相关性最高）
-    first_key = _normalize(all_tracks[0].title) + "|" + _normalize(all_tracks[0].artist)
-    group = groups[first_key]
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append((idx, r))
+    first_key = order[0]
 
     def _lat(name):
         v = manager.get_latency(name) if hasattr(manager, "get_latency") else None
         return v if isinstance(v, (int, float)) else 99.0
-    group.sort(key=lambda t: (-_quality_score(t[1].source_name, t[1].extra.get("_raw")),
-                              _lat(t[1].source_name),
-                              _kw_bonus(t[1].source_name),
-                              t[0]))
-    return [t[1] for t in group]
+
+    def _sort_group(items):
+        items.sort(key=lambda t: (-_quality_score(t[1].source_name, t[1].extra.get("_raw")),
+                                  _lat(t[1].source_name),
+                                  _kw_bonus(t[1].source_name),
+                                  t[0]))
+
+    _sort_group(groups[first_key])
+    picked = [t[1] for t in groups[first_key]]
+    for key in order[1:]:
+        picked.extend(t[1] for t in groups[key])
+    return picked
 
 
 def _pick_best(all_tracks, manager):

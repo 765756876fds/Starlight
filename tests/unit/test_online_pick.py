@@ -128,14 +128,27 @@ def test_pick_candidates_returns_sorted_list():
     assert [c.source_name for c in cands] == ["kg", "kw"]   # 音质优先
 
 
-def test_pick_candidates_excludes_other_song():
-    # 别的歌手的 flac 不进候选（首选组 = 首条所在组）
+def test_pick_candidates_keeps_other_version_as_fallback():
+    # 首选组（首条所在）排最前；不同版本/翻唱作为后备附后，不抢首选。
     tracks = [
-        _trk("kw", "晴天", "周杰伦", {"qualities": {"low": {}, "standard": {}}}),
-        _trk("kg", "晴天", "晚风纯音", {"qualities": {"low": {}, "high": {}}}),
+        _trk("kw", "晴天", "周杰伦", {"qualities": {"low": {}, "standard": {}}}),  # 首选组
+        _trk("kg", "晴天", "晚风纯音", {"qualities": {"low": {}, "high": {}}}),    # 其他版本
     ]
     cands = _pick_candidates(tracks, FakeMgr())
-    assert [c.artist for c in cands] == ["周杰伦"]
+    assert cands[0].artist == "周杰伦"            # 首选不被高音质翻唱抢走
+    assert [c.artist for c in cands] == ["周杰伦", "晚风纯音"]  # 其他版本保留为后备
+
+
+def test_pick_candidates_groups_same_recording_keeps_versions():
+    # 同一录音多源合并到首选组并组内择优；伴奏/Live 等不同版本附后保留。
+    tracks = [
+        _trk("kw", "晴天", "周杰伦", {"qualities": {"low": {}, "standard": {}}}),
+        _trk("kg", "晴天", "周杰伦", {"qualities": {"low": {}, "high": {}}}),
+        _trk("wy", "晴天 (伴奏)", "周杰伦", {"qualities": {"low": {}}}),
+    ]
+    cands = _pick_candidates(tracks, FakeMgr())
+    assert [c.source_name for c in cands[:2]] == ["kg", "kw"]  # 首选组内音质优先
+    assert cands[2].title == "晴天 (伴奏)"                      # 伴奏版本后备保留
 
 
 def test_pick_candidates_empty():
