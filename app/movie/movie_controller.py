@@ -37,6 +37,7 @@ from .cms_parser import (
     first_play_url as first_play_url,
     parse_cms_response as parse_cms_response,
     split_play_url as split_play_url,
+    title_match_rank,
 )
 from .source_manager import MovieSourceManager, _SingleSourceManager
 from .history import MovieHistory
@@ -618,6 +619,7 @@ class MovieController:
                     self._manual_cooldown(stamp, "learn")
                 self.last_search_source = src["name"]
                 self.last_search_error = ""
+                items.sort(key=lambda it: title_match_rank(it.get("vod_name") or it.get("name"), keyword))
                 return items
             if preferred and src.get("name") == "极速资源":
                 self._manual_cooldown(stamp, "clear")

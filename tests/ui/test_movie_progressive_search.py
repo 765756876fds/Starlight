@@ -300,3 +300,21 @@ def test_playback_evidence_only_changes_future_order_within_search_health_tier()
     assert order() == rows
     now[0] = 601
     assert order() == rows
+
+
+def test_exact_title_match_is_pinned_above_noise_within_batch(cms):
+    rows = [
+        dict(vod_id=1, vod_name="为了尊严孤注一掷", vod_play_url="正片$https://x/1"),
+        dict(vod_id=2, vod_name="孤注一掷", vod_play_url="正片$https://x/2"),
+        dict(vod_id=3, vod_name="深海渔场：鳖王养殖日记", vod_play_url="正片$https://x/3"),
+    ]
+    cms.modes['/s0'] = dict(rows=rows)
+    service, _, _ = cms.make(1)
+    batches, done = [], []
+    service.batch.connect(lambda _, value: batches.extend(value['items']))
+    service.completed.connect(lambda *_: done.append(True))
+    service.start("孤注一掷")
+    wait(lambda: done)
+    names = [b["vod_name"] for b in batches]
+    assert names[0] == "孤注一掷"
+    assert names == ["孤注一掷", "为了尊严孤注一掷", "深海渔场：鳖王养殖日记"]

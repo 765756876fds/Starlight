@@ -11,6 +11,7 @@ from urllib.parse import urlsplit, urlunsplit
 from PySide6.QtCore import QCoreApplication, QObject, Qt, QTimer, Signal
 
 from app.core.logger import get_logger
+from .cms_parser import title_match_rank
 from .search_process import SearchProcessPool
 
 logger = get_logger()
@@ -256,6 +257,8 @@ class ProgressiveMovieSearch(QObject):
             if work:
                 req["groups"][work] += 1
             rows.append(item)
+        # 片内稳定排序：准确匹配置顶；同级保持源内原序，不跨源合并、不判版本互换。
+        rows.sort(key=lambda it: title_match_rank(it.get("vod_name") or it.get("name"), req["keyword"]))
         req["shown"] += len(rows)
         logger.info("movie_search_source serial=%s source_tag=%s result=%s count=%s elapsed_ms=%s error_type=%s",
                     req["serial"], job["source"]["identity"][:12], result["status"], len(rows),

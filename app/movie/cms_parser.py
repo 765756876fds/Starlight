@@ -1,9 +1,29 @@
 """CMS 响应与分集地址解析；只处理输入数据，不访问外部资源。"""
 
 import json
+import re
+import unicodedata
 
 CMS_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 CMS_PROBE_KEYWORD = "流浪地球2"
+
+
+def title_match_rank(name, keyword):
+    """片内标题匹配度排序键：0 精确相等 / 1 关键词包含 / 2 不匹配。
+
+    仅用于准确匹配置顶展示；不据此合并跨源条目，也不判断剪辑版本或剧集是否可互换。
+    """
+    def key(text):
+        return re.sub(r"[\s._·]+", "", unicodedata.normalize("NFKC", str(text or ""))).casefold()
+    n, k = key(name), key(keyword)
+    if not k:
+        return 2
+    if n == k:
+        return 0
+    if k in n:
+        return 1
+    core = re.sub(r"[0-9]+", "", k)
+    return 1 if core and core in n else 2
 
 
 def parse_cms_response(text):
