@@ -75,8 +75,11 @@ class MovieQualityDialog(GlassDialog):
         self._list.setCurrentRow(current_row)
 
     def _make_item(self, option: QualityOption, current_label: str | None) -> QListWidgetItem:
-        size = f"{option.width}×{option.height}" if option.width and option.height else ""
-        main = " · ".join(part for part in (option.label, size) if part)
+        if "×" in option.label:
+            main = option.label  # non-standard tier already carries WxH
+        else:
+            size = f"{option.width}×{option.height}" if option.width and option.height else ""
+            main = " · ".join(part for part in (option.label, size) if part)
         item = QListWidgetItem(main or "未知")
         detail_parts = []
         evidence = _EVIDENCE_TEXT.get(option.evidence)

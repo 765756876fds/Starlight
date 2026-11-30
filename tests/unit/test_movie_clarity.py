@@ -39,6 +39,22 @@ def test_unknown_when_dimensions_missing():
     assert clarity.classify_resolution(0, 0)[0] == "未知"
 
 
+@pytest.mark.parametrize("w,h,label", [
+    (960, 540, "960×540"),   # 540P must not be promoted to 480P
+    (640, 360, "640×360"),   # 360P
+    (480, 270, "480×270"),   # 270P
+    (768, 432, "768×432"),
+])
+def test_non_standard_sizes_show_actual_dimensions(w, h, label):
+    result = clarity.classify_resolution(w, h)
+    assert result == (label, None)
+
+
+def test_true_480_line_stays_480p():
+    assert clarity.classify_resolution(640, 480)[0] == "480P"
+    assert clarity.classify_resolution(848, 480)[0] == "480P"
+
+
 # ---- manifest parsing -------------------------------------------------------
 
 MASTER = """#EXTM3U
@@ -53,8 +69,10 @@ low/prog_index.m3u8
 
 def test_parse_master_variants_absolutizes_uris():
     base = "https://cdn.example.com/demo/master.m3u8"
-    variants = clarity.parse_hls_master(MASTER, base)
+    parsed = clarity.parse_hls_master(MASTER, base)
+    variants = parsed["variants"]
     assert len(variants) == 3
+    assert parsed["audio_groups"] == {}
     assert variants[0]["resolution"] == "1280x720"
     assert variants[0]["bandwidth"] == 2000000
     assert variants[0]["uri"] == "https://cdn.example.com/demo/v6/prog_index.m3u8"
@@ -108,6 +126,44 @@ def test_declared_vs_measured_mismatch_is_recorded_not_silently_aligned():
     mismatch = next(o for o in report.options if o.note and "清单 1280×720" in o.note)
     assert (mismatch.width, mismatch.height) == (1920, 1080)
     assert mismatch.label == "1080P"
+
+
+EXTERNAL_AUDIO_MASTER = """#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud1",LANGUAGE="en",NAME="English",CHANNELS="2",URI="a1/prog_index.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="aud1"
+v6/prog_index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.42E01E"
+low/prog_index.m3u8
+"""
+
+
+def test_external_audio_group_is_parsed():
+    base = "https://cdn.example.com/demo/master.m3u8"
+    parsed = clarity.parse_hls_master(EXTERNAL_AUDIO_MASTER, base)
+    assert parsed["audio_groups"] == {
+        "aud1": "https://cdn.example.com/demo/a1/prog_index.m3u8"}
+    ext = next(v for v in parsed["variants"] if v["audio_group"] == "aud1")
+    assert ext["uri"].endswith("v6/prog_index.m3u8")
+
+
+def test_external_audio_variant_falls_back_to_master_not_child():
+    with patch.object(clarity, "fetch_manifest",
+                      return_value={"ok": True, "http": 200, "text": EXTERNAL_AUDIO_MASTER,
+                                    "url": "https://cdn.example.com/demo/master.m3u8"}), \
+         patch.object(clarity, "probe_ffprobe", return_value={"ok": False, "error": "x"}):
+        report = clarity.probe_media_url("https://cdn.example.com/demo/master.m3u8")
+    by_label = {o.label: o for o in report.options}
+    # The external-audio 720P variant is not offered as a locked standalone
+    # quality; it collapses into one master-playback fallback.
+    fallback = by_label["源自动选择"]
+    assert fallback.uri == "https://cdn.example.com/demo/master.m3u8"
+    assert fallback.audio_external is True
+    assert fallback.reliable is False
+    # The self-contained 360P variant stays selectable from its own playlist.
+    inline = next(o for o in report.options if (o.width, o.height) == (640, 360))
+    assert inline.uri.endswith("low/prog_index.m3u8")
+    assert inline.reliable is True
+    assert inline.audio_external is False
 
 
 MEDIA_PLAYLIST = """#EXTM3U

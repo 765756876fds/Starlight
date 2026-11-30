@@ -1285,6 +1285,7 @@ class VideoPlayerWindow(QWidget):
         report = movie.clarity_report(item, self._current_index)
         if report is None:
             return
+        open_tag = movie.playback_candidate_tag(item, self._current_index)
         from PySide6.QtWidgets import QDialog
         from .movie_quality_dialog import MovieQualityDialog
         current = (getattr(movie, "_clarity", None) or {}).get("option")
@@ -1292,10 +1293,16 @@ class VideoPlayerWindow(QWidget):
                                  current_label=current.label if current else None)
         if dlg.exec() != QDialog.Accepted:
             return
+        # The movie/episode may have changed while the dialog was open (auto
+        # play-next, switch elsewhere). Re-check the candidate tag and drop a
+        # stale choice instead of loading an expired resource.
+        if movie.playback_candidate_tag(self._current_item,
+                                        self._current_index) != open_tag:
+            return
         option = dlg.selected_option()
         if option is None or not option.uri:
             return
-        movie.play(item, index=self._current_index,
+        movie.play(self._current_item, index=self._current_index,
                    quality_uri=option.uri, quality_option=option)
 
     def _on_stopped(self):

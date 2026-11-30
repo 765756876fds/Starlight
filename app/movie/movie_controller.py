@@ -832,6 +832,29 @@ class MovieController:
         elif eps:
             idx = 0
             url = eps[0][1]
+        # Same-source rendition switch: keep the playing position and pause state
+        # instead of restarting from zero. Matched by candidate tag (the UI may
+        # hold a copied item dict, so object identity is not reliable). A fresh
+        # load uses the normal path.
+        same_session = False
+        if quality_uri and self._current is not None:
+            try:
+                same_session = (
+                    self.playback_candidate_tag(self._current, self._current_index or 0)
+                    == self.playback_candidate_tag(item, idx))
+            except Exception:
+                same_session = False
+        resume_pos = None
+        resume_pause = None
+        if same_session:
+            try:
+                pos = self.get_position()
+                if isinstance(pos, (int, float)) and pos > 1:
+                    resume_pos = float(pos)
+                paused = self.mpv.get_property("pause", timeout=.2)
+                resume_pause = bool(paused) if isinstance(paused, bool) else None
+            except Exception:
+                resume_pos, resume_pause = None, None
         if quality_uri:
             # Selected rendition from the same master playlist replaces the
             # default episode URL. No transcoding is performed here.
@@ -906,10 +929,11 @@ class MovieController:
             if restore_playing:
                 self.mpv.set_property("pause", False)
             return self._play_feedback(item, index, "load_rejected", "播放器拒绝加载该地址，请选择其他候选。", media_url=url)
-        # 确保新视频开始播放（不继承之前的暂停状态）
-        self.mpv.set_property("pause", False)
+        # 确保新视频开始播放；同源变体切换保留原暂停状态，其余路径照常起播。
+        keep_paused = same_session and resume_pause is True
+        self.mpv.set_property("pause", True if keep_paused else False)
         try:
-            self.mpv._properties["pause"] = False
+            self.mpv._properties["pause"] = keep_paused
         except Exception:
             pass
         if self._discard_cancelled_ui_load(_ui_cancel):
@@ -928,10 +952,14 @@ class MovieController:
         self._history_recorded_gen = None
         self._film_last_sample = None
         self._film_saved_at = 0
-        position = item.get("_resume_position")
-        self._resume_pending = ((self._playback_gen, self._current_index, float(position), 0) if not item.get("local_file")
-                                and type(position) in (int, float) and position > 0 else None)
-        self._write_state(playing=_ui_cancel is None, paused=False)
+        if same_session and resume_pos is not None:
+            # Re-seek the same movie at the pre-switch position after load.
+            self._resume_pending = (self._playback_gen, self._current_index, resume_pos, 0)
+        else:
+            position = item.get("_resume_position")
+            self._resume_pending = ((self._playback_gen, self._current_index, float(position), 0) if not item.get("local_file")
+                                    and type(position) in (int, float) and position > 0 else None)
+        self._write_state(playing=_ui_cancel is None, paused=keep_paused)
         self._pending_local_subtitle = None
         if item.get("local_file"):
             self._load_local_subtitle(str(url))
@@ -1403,27 +1431,61 @@ class MovieController:
                 pass
         self._clarity = {"gen": 0, "report": None, "key": None, "option": None}
 
+    @staticmethod
+    def _valid_dimension(value) -> int | None:
+        """Accept only a positive real size; ``unknown``/None/0 are rejected."""
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return None
+        return number if number > 0 else None
+
+    def _read_live_video_dims(self) -> tuple[int, int] | None:
+        """On-demand direct MPV property read for quality verification.
+
+        Reuses the existing ``video-params`` read; no second monitor thread and
+        no extra event pipe are started just for this check.
+        """
+        try:
+            params = self.mpv.get_video_params() or {}
+            w = self._valid_dimension(params.get("w"))
+            h = self._valid_dimension(params.get("h"))
+            if w and h:
+                return w, h
+        except Exception:
+            pass
+        return None
+
     def verify_played_quality(self, option) -> dict:
         """Cross-check the actually rendered resolution against the chosen option.
 
-        Uses the phase-1 telemetry snapshot. A mismatch is reported honestly;
-        the chosen tier is never silently promoted to what actually played.
+        Prefers the phase-1 telemetry snapshot; when diagnostics are off and no
+        monitor is attached, falls back to a direct MPV ``video-params`` read.
+        A mismatch is reported honestly; the chosen tier is never silently
+        promoted to what actually played. A missing ``unknown`` string is never
+        treated as a real dimension.
         """
         selected = option.label if option is not None else None
         selected_dims = (option.width, option.height) if option is not None else (None, None)
+        actual = None
+        source = None
         snap = self.playback_telemetry()
-        if snap is None:
-            return {"matched": None, "actual": None, "selected": selected,
-                    "selected_dims": selected_dims, "note": "无监测数据"}
-        media = snap.get("media") or {}
-        width, height = media.get("video_width"), media.get("video_height")
-        actual = (width, height) if width and height else None
+        if snap is not None:
+            media = snap.get("media") or {}
+            w = self._valid_dimension(media.get("video_width"))
+            h = self._valid_dimension(media.get("video_height"))
+            if w and h:
+                actual, source = (w, h), "telemetry"
+        if actual is None:
+            live = self._read_live_video_dims()
+            if live is not None:
+                actual, source = live, "live"
         if actual is None:
             return {"matched": None, "actual": None, "selected": selected,
                     "selected_dims": selected_dims, "note": "实测分辨率不可读"}
-        matched = bool(option) and option.matches_dimensions(width, height)
+        matched = bool(option) and option.matches_dimensions(actual[0], actual[1])
         return {"matched": matched, "actual": actual, "selected": selected,
-                "selected_dims": selected_dims}
+                "selected_dims": selected_dims, "source": source}
 
     def _start_playback_diagnostics(self, mode, source=None, *, media_url=None,
                                     requested_at=None, _origin_hint=None):

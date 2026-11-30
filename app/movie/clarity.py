@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from urllib.parse import urljoin
@@ -74,14 +75,26 @@ def parse_attrs(line: str) -> dict[str, str]:
     return attrs
 
 
-def parse_hls_master(text: str, base_url: str) -> list[dict[str, object]]:
-    """Return video variants from a master playlist; URIs are absolutized."""
+def parse_hls_master(text: str, base_url: str) -> dict[str, object]:
+    """Return video variants and the independent audio groups of a master playlist.
+
+    ``audio_groups`` maps ``GROUP-ID`` → absolutized audio playlist URI. A video
+    variant that references an external group (``AUDIO="..."``) keeps its audio
+    in a separate playlist; loading the video-only child playlist on its own
+    drops the audio track (verified against the public Apple bipbop stream).
+    URIs are absolutized against ``base_url``.
+    """
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     variants: list[dict[str, object]] = []
+    audio_groups: dict[str, str] = {}
     i = 0
     while i < len(lines):
         ln = lines[i]
-        if ln.startswith("#EXT-X-STREAM-INF"):
+        if ln.startswith("#EXT-X-MEDIA"):
+            attrs = parse_attrs(ln)
+            if attrs.get("TYPE") == "AUDIO" and attrs.get("GROUP-ID") and attrs.get("URI"):
+                audio_groups[attrs["GROUP-ID"]] = urljoin(base_url, attrs["URI"])
+        elif ln.startswith("#EXT-X-STREAM-INF"):
             attrs = parse_attrs(ln)
             uri = lines[i + 1] if i + 1 < len(lines) and not lines[i + 1].startswith("#") else None
             variants.append({
@@ -90,10 +103,11 @@ def parse_hls_master(text: str, base_url: str) -> list[dict[str, object]]:
                 "resolution": attrs.get("RESOLUTION"),
                 "codecs": attrs.get("CODECS"),
                 "frame_rate": attrs.get("FRAME-RATE"),
+                "audio_group": attrs.get("AUDIO"),
                 "uri": urljoin(base_url, uri) if uri else None,
             })
         i += 1
-    return variants
+    return {"variants": variants, "audio_groups": audio_groups}
 
 
 def parse_hls_media(text: str) -> dict[str, object]:
@@ -102,10 +116,13 @@ def parse_hls_media(text: str) -> dict[str, object]:
 
 
 def classify_resolution(width: int | None, height: int | None) -> tuple[str, str | None]:
-    """Classify a display label from width; retain the real WxH note.
+    """Classify a display label; retain the real WxH note.
 
-    Width is the primary axis so widescreen crops keep their true tier. Returns
-    ``(label, note)``; note is ``None`` when there are no dimensions at all.
+    Width is the primary axis so widescreen crops (e.g. 1920×800) keep their
+    true tier. Standard tiers are 480P/720P/1080P/2K/4K. Non-standard sizes
+    such as 540P/360P/270P are shown as their actual WxH instead of being
+    lumped under 480P. Returns ``(label, note)``; note is ``None`` when the
+    label already carries the dimensions or dimensions are missing.
     """
     w, h = _parse_int(width), _parse_int(height)
     if not w or not h or w <= 0 or h <= 0:
@@ -118,10 +135,13 @@ def classify_resolution(width: int | None, height: int | None) -> tuple[str, str
         label = "1080P"
     elif w >= 1000:
         label = "720P"
-    else:
+    elif 460 <= h <= 500:
+        # True 480-line SD (640×480 / 854×480). Other short-side sizes are
+        # non-standard and must not be promoted to 480P.
         label = "480P"
-    note = f"{w}×{h}"
-    return label, note
+    else:
+        return f"{w}×{h}", None
+    return label, f"{w}×{h}"
 
 
 def _resolution_pair(resolution: str | None) -> tuple[int | None, int | None]:
@@ -150,7 +170,12 @@ def resolve_ffprobe(configured: str | None = None) -> str:
 
 
 def fetch_manifest(url: str, cancel: threading.Event | None = None) -> dict[str, object]:
-    """Bounded manifest text fetch. Returns ``{ok, http, text, url, error}``."""
+    """Bounded manifest text fetch. Returns ``{ok, http, text, url, error}``.
+
+    The streamed response is always closed, including on cancel/error, so a
+    fast sequence of probes does not leak sockets.
+    """
+    response = None
     try:
         response = requests.get(url, headers=UA, timeout=FETCH_TIMEOUT, stream=True)
         head = bytearray()
@@ -166,27 +191,66 @@ def fetch_manifest(url: str, cancel: threading.Event | None = None) -> dict[str,
         return {"ok": False, "error": type(exc).__name__}
     except Exception as exc:  # defensive: any collector failure stays non-fatal
         return {"ok": False, "error": type(exc).__name__}
+    finally:
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+
+def _terminate(proc: subprocess.Popen) -> None:
+    """Terminate a probe child and reap it, without leaving a stray ffprobe."""
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=2)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
 
 
 def probe_ffprobe(url: str, ffprobe: str,
                   cancel: threading.Event | None = None) -> dict[str, object]:
-    """Read container/stream metadata only; does not download the whole media."""
+    """Read container/stream metadata only; does not download the whole media.
+
+    The child is polled so a cancel (movie/line switch) or timeout terminates
+    and reaps it promptly; a fast probe sequence must not accumulate orphan
+    ffprobe processes.
+    """
     if not ffprobe:
         return {"ok": False, "error": "ffprobe_unavailable"}
+    proc: subprocess.Popen | None = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [ffprobe, "-v", "error", "-print_format", "json",
              "-show_format", "-show_streams", url],
-            capture_output=True, text=True, timeout=FFPROBE_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": "timeout"}
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     except OSError as exc:
         return {"ok": False, "error": type(exc).__name__}
+
+    deadline = time.monotonic() + FFPROBE_TIMEOUT
+    while True:
+        if cancel is not None and cancel.is_set():
+            _terminate(proc)
+            return {"ok": False, "error": "cancelled"}
+        if proc.poll() is not None:
+            break
+        if time.monotonic() > deadline:
+            _terminate(proc)
+            return {"ok": False, "error": "timeout"}
+        time.sleep(0.1)
+
+    out, err = proc.communicate()
     if proc.returncode != 0:
         # Do not surface the input URL or a raw ffprobe diagnostic to the UI.
         return {"ok": False, "error": "probe_failed"}
     try:
-        data = json.loads(proc.stdout or "{}")
+        data = json.loads(out or "{}")
     except json.JSONDecodeError:
         return {"ok": False, "error": "bad_json"}
     video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), {})
@@ -236,6 +300,16 @@ class QualityOption:
     note: str | None = None
     bandwidths: tuple[int, ...] = ()
     alt_count: int = 0
+    # Child playlist used only for ffprobe dimension measurement; the playable
+    # address is ``uri``. For variants whose audio lives in an independent HLS
+    # group, ``variant_uri`` is the video-only child and ``uri`` falls back to
+    # the master so the audio group association is not lost.
+    variant_uri: str | None = None
+    audio_external: bool = False
+    # False when the variant cannot be reliably opened on its own without
+    # dropping the audio track; such options are not offered as a standalone
+    # selectable quality.
+    reliable: bool = True
 
     def matches_dimensions(self, width: int | None, height: int | None) -> bool:
         """Loose match against measured playback dimensions (D-stage check)."""
@@ -266,15 +340,30 @@ class ClarityReport:
         return sorted(self.options, key=rank, reverse=True)[0]
 
 
-def _option_from_manifest_variant(variant: dict[str, object]) -> QualityOption:
+def _option_from_manifest_variant(variant: dict[str, object],
+                                  audio_groups: dict[str, str],
+                                  master_url: str) -> QualityOption:
     w, h = _resolution_pair(str(variant.get("resolution") or ""))
     label, note = classify_resolution(w, h)
     bandwidth = variant.get("bandwidth") or variant.get("average_bandwidth")
+    child_uri = variant.get("uri")
+    group = variant.get("audio_group")
+    external = bool(group and group in audio_groups)
+    if external:
+        # Audio lives in an independent group; the child playlist is video-only.
+        # Play the master so mpv keeps the audio association, and do not offer
+        # this child as a reliably selectable standalone quality.
+        return QualityOption(
+            label=label, width=w, height=h,
+            bandwidth_bps=bandwidth, codecs=variant.get("codecs"),
+            uri=master_url, evidence=EVIDENCE_MANIFEST,
+            kind=KIND_VARIANT, note=note,
+            variant_uri=child_uri, audio_external=True, reliable=False)
     return QualityOption(
         label=label, width=w, height=h,
         bandwidth_bps=bandwidth, codecs=variant.get("codecs"),
-        uri=variant.get("uri"), evidence=EVIDENCE_MANIFEST,
-        kind=KIND_VARIANT, note=note)
+        uri=child_uri, evidence=EVIDENCE_MANIFEST,
+        kind=KIND_VARIANT, note=note, variant_uri=child_uri, reliable=True)
 
 
 def _collapse_variants(options: list[QualityOption]) -> list[QualityOption]:
@@ -307,6 +396,30 @@ def _collapse_variants(options: list[QualityOption]) -> list[QualityOption]:
     return collapsed
 
 
+def _split_reliable_and_fallback(options: list[QualityOption],
+                                 master_url: str) -> list[QualityOption]:
+    """Keep reliably standalone variants; merge external-audio variants into one
+    master fallback.
+
+    Variants whose audio lives in an independent HLS group cannot be opened from
+    their video-only child playlist without dropping the track, so they are not
+    offered as separate locked qualities. They collapse into a single
+    "source auto-select" entry that plays the master and keeps the audio group.
+    """
+    reliable = [o for o in options if o.reliable]
+    external = [o for o in options if not o.reliable]
+    if not external:
+        return options
+    bandwidths = tuple(sorted({b for o in external if (b := o.bandwidth_bps)},
+                              reverse=True))
+    fallback = QualityOption(
+        label="源自动选择", uri=master_url, evidence=EVIDENCE_MANIFEST,
+        kind=KIND_VARIANT, note="音频在独立音轨组，由源组合播放",
+        bandwidths=bandwidths, alt_count=len(external) - 1,
+        audio_external=True, reliable=False)
+    return reliable + [fallback] if reliable else [fallback]
+
+
 def _merge_probe_into_option(option: QualityOption, probe: dict[str, object]) -> QualityOption:
     video = probe.get("video") or {}
     w, h = _parse_int(video.get("width")), _parse_int(video.get("height"))
@@ -318,7 +431,9 @@ def _merge_probe_into_option(option: QualityOption, probe: dict[str, object]) ->
         label=label, width=w, height=h,
         bandwidth_bps=option.bandwidth_bps, codecs=video.get("codec") or option.codecs,
         uri=option.uri, evidence=EVIDENCE_PROBE, kind=option.kind,
-        note="；".join(note_parts) if note_parts else None)
+        note="；".join(note_parts) if note_parts else None,
+        variant_uri=option.variant_uri, audio_external=option.audio_external,
+        reliable=option.reliable)
 
 
 def _direct_option_from_probe(probe: dict[str, object], uri: str | None) -> QualityOption:
@@ -382,32 +497,37 @@ def probe_media_url(url: str, *, ffprobe_path: str | None = None,
         return report
 
     if "#EXT-X-STREAM-INF" in text:
-        variants = parse_hls_master(text, final_url)
+        parsed = parse_hls_master(text, final_url)
+        variants = parsed["variants"]
+        audio_groups = parsed["audio_groups"]
         if not variants:
             report.status = STATUS_UNKNOWN
             report.options = [QualityOption(label="未知", uri=url,
                                             evidence=EVIDENCE_UNKNOWN)]
             return report
-        options = [_option_from_manifest_variant(v) for v in variants]
+        options = [_option_from_manifest_variant(v, audio_groups, final_url)
+                   for v in variants]
         # Probe a bounded, de-duplicated subset to confirm real dimensions.
+        # Probe the video child playlist (variant_uri), not the master fallback.
         seen: set[tuple[int | None, int | None]] = set()
         picked: list[QualityOption] = []
         for opt in options:
             key = (opt.width, opt.height)
-            if opt.uri and key not in seen:
+            if opt.variant_uri and key not in seen:
                 seen.add(key)
                 picked.append(opt)
         for opt in picked[:max(0, probe_variants)]:
             if cancel is not None and cancel.is_set():
                 break
-            probe = probe_ffprobe(opt.uri, ffprobe, cancel)
+            probe = probe_ffprobe(opt.variant_uri, ffprobe, cancel)
             if probe.get("ok"):
                 report.probe_done = True
                 idx = options.index(opt)
                 options[idx] = _merge_probe_into_option(opt, probe)
         # Collapse same-resolution variants: one entry per tier in the UI,
         # extra bitrates kept in bandwidths/alt_count for the detail view.
-        report.options = _collapse_variants(options)
+        collapsed = _collapse_variants(options)
+        report.options = _split_reliable_and_fallback(collapsed, final_url)
         report.status = STATUS_OK
         return report
 

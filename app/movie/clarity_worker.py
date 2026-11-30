@@ -24,6 +24,9 @@ class ClarityWorker:
     def __init__(self, probe_fn: Callable[..., clarity.ClarityReport] | None = None):
         self._probe = probe_fn or clarity.probe_media_url
         self._lock = threading.Lock()
+        # Serializes actual probe execution so a fast sequence of movie/line
+        # switches never accumulates several in-flight ffprobe/HTTP probes.
+        self._run_lock = threading.Lock()
         self._generation = 0
         self._cancel: threading.Event | None = None
 
@@ -54,7 +57,10 @@ class ClarityWorker:
     def _run(self, generation: int, url: str, on_result: ResultCallback,
              ffprobe_path: str | None, cancel: threading.Event) -> None:
         try:
-            report = self._probe(url, ffprobe_path=ffprobe_path, cancel=cancel)
+            with self._run_lock:
+                if cancel.is_set():
+                    return
+                report = self._probe(url, ffprobe_path=ffprobe_path, cancel=cancel)
         except Exception as exc:  # collector failure must never escape to the UI
             report = clarity.ClarityReport(
                 source_url=url, status=clarity.STATUS_UNKNOWN,
