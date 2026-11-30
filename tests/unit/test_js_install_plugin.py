@@ -146,6 +146,50 @@ def test_install_reload_fail(tmp_path, monkeypatch):
     assert not (mf_dir / "kw.js").exists()
 
 
+def test_install_reload_fail_restores_bridge(tmp_path, monkeypatch):
+    """reload 失败回退文件后，再 reload 一次按干净目录恢复宿主。"""
+    mf_dir, lx_dir = tmp_path / "mf", tmp_path / "lx"
+    mf_dir.mkdir()
+    lx_dir.mkdir()
+    src = _write_source(tmp_path, "kw.js")
+    s = _make_source(mf_dir, lx_dir)
+    calls = []
+
+    def _reload():
+        calls.append(1)
+        return False
+
+    monkeypatch.setattr(s, "reload", _reload)
+    out = s.install_plugin(str(src), "musicfree")
+    assert out["ok"] is False
+    assert len(calls) == 2  # 首次导入重载 + 回退后恢复重载
+    assert out["recovered"] is False
+    assert not (mf_dir / "kw.js").exists()
+
+
+def test_install_reload_exception_restores_best_effort(tmp_path, monkeypatch):
+    """reload 抛异常回退后，二次恢复尽力而为；失败不掩盖原始错误。"""
+    mf_dir, lx_dir = tmp_path / "mf", tmp_path / "lx"
+    mf_dir.mkdir()
+    lx_dir.mkdir()
+    (mf_dir / "old.js").write_text("// old", encoding="utf-8")
+    src = _write_source(tmp_path, "kw.js")
+    s = _make_source(mf_dir, lx_dir)
+    calls = []
+
+    def _boom():
+        calls.append(1)
+        raise RuntimeError("bridge down")
+
+    monkeypatch.setattr(s, "reload", _boom)
+    out = s.install_plugin(str(src), "musicfree")
+    assert out["ok"] is False
+    assert len(calls) == 2  # 首次 + 回退后恢复尝试
+    assert out["recovered"] is False
+    assert not (mf_dir / "kw.js").exists()
+    assert (mf_dir / "old.js").exists()
+
+
 def test_install_reload_exception_rolls_back(tmp_path, monkeypatch):
     """reload 抛异常时同样回退本次新增文件，不删除既有插件。"""
     mf_dir, lx_dir = tmp_path / "mf", tmp_path / "lx"

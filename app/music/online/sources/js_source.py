@@ -537,10 +537,14 @@ class JSMusicSource(MusicSource):
                 ok = self.reload()
             except Exception as e:
                 self._rollback_install(target)
-                return {"ok": False, "error": f"重载异常，已回退本次文件: {e}"}
+                recovered = self._restore_after_rollback()
+                return {"ok": False, "error": f"重载异常，已回退本次文件: {e}",
+                        "recovered": recovered}
             if not ok:
                 self._rollback_install(target)
-                return {"ok": False, "error": "reload-fail: 新插件未通过重载，已回退本次文件"}
+                recovered = self._restore_after_rollback()
+                return {"ok": False, "error": "reload-fail: 新插件未通过重载，已回退本次文件",
+                        "recovered": recovered}
             return {"ok": True, "name": name, "file": str(target), "error": None}
         except Exception as e:  # noqa: BLE001 - 导入失败回传 UI
             return {"ok": False, "error": str(e)}
@@ -564,6 +568,19 @@ class JSMusicSource(MusicSource):
                 os.remove(tmp)
         except OSError as e:
             print(f"[JSBridge] 回退插件文件失败（需手动清理 {target}）: {e}", flush=True)
+
+    def _restore_after_rollback(self) -> bool:
+        """回退本次导入后，按既有插件目录重启 bridge，尽量恢复宿主可用状态。
+
+        reload 失败时旧进程已被终止、新进程可能未就绪；仅删本次新增文件不足以
+        让宿主回到可用状态。此处再 reload 一次，按回退后的干净目录拉起 bridge。
+        二次恢复失败只记日志，不掩盖原始导入错误。
+        """
+        try:
+            return bool(self.reload())
+        except Exception as e:  # noqa: BLE001 - 恢复失败不掩盖原始错误
+            print(f"[JSBridge] 回退后恢复 bridge 失败（需手动刷新/重启）: {e}", flush=True)
+            return False
 
     def _parse_tracks(self, result: list) -> list[OnlineTrack]:
         out: list[OnlineTrack] = []

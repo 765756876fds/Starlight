@@ -10,9 +10,10 @@ from app.music.controller import (
 from app.music.online.models import OnlineTrack
 
 
-def _trk(name, title, artist, raw):
+def _trk(name, title, artist, raw, *, album="", duration=0):
     return OnlineTrack(source_name=name, track_id="t1", title=title,
-                       artist=artist, extra={"_raw": raw})
+                       artist=artist, album=album, duration_seconds=duration,
+                       extra={"_raw": raw})
 
 
 class FakeMgr:
@@ -181,6 +182,48 @@ def test_pick_candidates_empty():
 def test_pick_candidates_single():
     t = _trk("kw", "晴天", "周杰伦", None)
     assert _pick_candidates([t], FakeMgr()) == [t]
+
+
+# ---------- 多特征录音细分（时长/专辑/版本/标识符）----------
+
+def test_primary_excludes_short_preview_by_duration():
+    # 同名同歌手：完整版 267.9s 与 45.0s 试听片段时长冲突，不并入同一首选组；
+    # 自动 failover 不把试听片段当作完整版替换。
+    tracks = [
+        _trk("kw", "江南", "林俊杰", {"qualities": {"high": {}}},
+             album="第二天堂", duration=267.9),
+        _trk("kg", "江南", "林俊杰", {"qualities": {"high": {}}},
+             album="第二天堂", duration=45.0),
+    ]
+    primary = _primary_candidates(tracks, FakeMgr())
+    assert len(primary) == 1
+    assert primary[0].source_name == "kw"
+    assert primary[0].duration_seconds == 267.9
+
+
+def test_primary_keeps_same_album_duration_multi_source():
+    # 同名同歌手、同专辑同时长：不同音源属同一录音，组内择优保留。
+    tracks = [
+        _trk("kw", "曹操", "林俊杰", {"qualities": {"standard": {}}},
+             album="曹操", duration=242.0),
+        _trk("kg", "曹操", "林俊杰", {"qualities": {"high": {}}},
+             album="曹操", duration=242.0),
+    ]
+    primary = _primary_candidates(tracks, FakeMgr())
+    assert [c.source_name for c in primary] == ["kg", "kw"]
+
+
+def test_primary_splits_conflicting_album():
+    # 同名同歌手但专辑不同 → 不同录音，不并入首选组。
+    tracks = [
+        _trk("kw", "晴天", "周杰伦", {"qualities": {"high": {}}},
+             album="叶惠美", duration=269.0),
+        _trk("wy", "晴天", "周杰伦", {"qualities": {"high": {}}},
+             album="精选集", duration=269.0),
+    ]
+    primary = _primary_candidates(tracks, FakeMgr())
+    assert len(primary) == 1
+    assert primary[0].album == "叶惠美"
 
 
 # ---------- _kw_bonus ----------

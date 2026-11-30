@@ -275,6 +275,7 @@ class MusicPanel(QWidget):
         self._search_mode = "relevance"
         self._search_heat_available = False
         self._search_rank_done = False   # 本代际是否已在收集完成后自动重排一次
+        self._search_user_sort = False   # 用户本轮是否显式切换了排序（需即时重排一次）
         self._search_pending_render = False
         self._active_search = None
         self._pending_search = None
@@ -1257,6 +1258,9 @@ class MusicPanel(QWidget):
         if self._search_pages is None or (mode == "heat" and not self._search_heat_available):
             return
         self._search_mode = mode
+        # 用户显式切换排序：对当前已到达结果即时重排一次；后台后续增量到达
+        # 仍按到达序追加、不主动反复跳动，待收集完成后再完整重排。
+        self._search_user_sort = True
         self._render_search_pages()
 
     def _sort_tracks(self, key):
@@ -1906,8 +1910,10 @@ class MusicPanel(QWidget):
         results = session.results()
         owner = self.cb_source.currentData()
         loading = session.loading(owner)
+        user_sort = self._search_user_sort
+        self._search_user_sort = False
         self._on_search_done(results, display_query=session.keyword,
-                             paged=True, loading=loading)
+                             paged=True, loading=loading, user_sort=user_sort)
         errors = session.errors(owner)
         count = len(self._tracks_by_row)
         successful = bool(results.successful_sources if owner is None else owner in results.successful_sources)
@@ -2012,6 +2018,7 @@ class MusicPanel(QWidget):
                 self._search_visible_limit = 30
                 self._search_mode = "relevance"
                 self._search_rank_done = False
+                self._search_user_sort = False
                 self._search_pointer.until = 0.0
                 self.refresh_online_sources(include_discovery=False)
                 session.request()
@@ -2087,7 +2094,8 @@ class MusicPanel(QWidget):
         return "请重试或更换音源；若持续失败，请在设置中检查插件和网络"
 
     def _on_search_done(self, result: dict, search_generation=None, on_done=None,
-                        on_failed=None, *, display_query="", paged=False, loading=False):
+                        on_failed=None, *, display_query="", paged=False, loading=False,
+                        user_sort=False):
         if search_generation is not None and search_generation != self._search_generation:
             return
         self._last_online_result = result
@@ -2127,7 +2135,9 @@ class MusicPanel(QWidget):
         ]
         # 后台收集中：首批按到达顺序快速展示，新增结果只追加、不反复重排跳动；
         # 待收集完成后在完成分支自动重排一次（rank/group/search_rows）。
-        collecting = paged and loading and not self._search_rank_done
+        # 用户本轮显式切换排序（user_sort）属主动操作，对已到达结果即时重排一次，
+        # 但不提前置位 rank_done：后续后台增量仍按到达序追加，直到收集完成。
+        collecting = paged and loading and not self._search_rank_done and not user_sort
         if not collecting:
             if display_query:
                 tracks_for_search = rank_manual_search(tracks_for_search, display_query)
@@ -2155,7 +2165,7 @@ class MusicPanel(QWidget):
             ranked = ranked[:self._search_visible_limit]
             groups = [row.tracks for row in ranked]
             notes = [resource_note(row, self._search_mode) for row in ranked]
-            if not collecting:
+            if not loading:
                 self._search_rank_done = True
         self._track_versions = groups
         tracks_for_search = [group[0] for group in groups]

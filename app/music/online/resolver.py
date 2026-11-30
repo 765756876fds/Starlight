@@ -8,12 +8,18 @@ track 元数据。内部完成：多源搜索 → 候选排序（音质/耗时/�
 不碰 mpv、不碰播放队列、不碰 Qt 信号——解析结果由调用方
 （MusicController 的后台 worker）消费并决定是否落盘播放。
 """
+import math
 import re
 from typing import Any
 
 from ...core.logger import get_logger
+from .content_choices import _identifiers, _id_evidence, _version
 
 logger = get_logger()
+
+# 时长容差（秒）：两条都有有效时长且差距超过该值，判为不同录音
+# （如 45s 试听片段 vs 267s 完整版）。
+_DURATION_TOLERANCE = 3.0
 
 
 # mpv http-header-fields 用逗号分隔，值含逗号会破坏语法；只转发安全字段。
@@ -83,18 +89,68 @@ def _kw_bonus(name: str) -> int:
     return 0 if ("kw" in n or "酷我" in n) else 1
 
 
+def _recording_conflict(a, b) -> bool:
+    """两条候选是否明确指向**不同录音**。
+
+    仅在标题/歌手归一化相同的桶内调用；结合版本字段、时长、专辑与
+    ISRC/MBID 标识符做冲突判定。任一关键证据缺失时**不否决**（证据不足
+    不误拆），避免把缺元数据的同源多源错误拆散。返回 True = 冲突，应分属不同组。
+    """
+    # 版本标记（Live/伴奏/翻唱/剧场版等 extra 版本字段）不同 → 不同录音
+    va, vb = _version(a), _version(b)
+    if va and vb and va != vb:
+        return True
+    # 时长：两条都有有效时长且差距超容差 → 不同录音（试听片段 vs 完整版）
+    da, db = a.duration_seconds, b.duration_seconds
+    if (isinstance(da, (int, float)) and isinstance(db, (int, float))
+            and math.isfinite(da) and math.isfinite(db) and da > 0 and db > 0
+            and abs(da - db) > _DURATION_TOLERANCE):
+        return True
+    # 专辑：两条都有专辑且归一化不同 → 不同录音
+    aa, ab = _normalize(a.album), _normalize(b.album)
+    if aa and ab and aa != ab:
+        return True
+    # 标识符（ISRC/MBID）明确冲突 → 不同录音
+    _, conflict = _id_evidence(_identifiers(a), _identifiers(b))
+    if conflict:
+        return True
+    return False
+
+
 def _group_tracks(all_tracks):
-    """按 标题|歌手 归一化分组。返回 (groups, order)：
-    groups[key] = [(原序号, track), ...]；order 为组首次出现顺序。"""
-    groups: dict[str, list] = {}
+    """先按 标题|歌手 归一化归桶；桶内再按时长/专辑/版本/标识符细分录音。
+
+    返回 (groups, order)：groups[key] = [(原序号, track), ...]；
+    order 为组首次出现顺序。同名不同录音（试听片段、异专辑、异版本、
+    标识符冲突）不并入同一首选组，避免自动 failover 错替换。
+    """
+    buckets: dict[str, list] = {}
     order: list[str] = []
     for idx, r in enumerate(all_tracks):
         key = _normalize(r.title) + "|" + _normalize(r.artist)
-        if key not in groups:
-            groups[key] = []
+        if key not in buckets:
+            buckets[key] = []
             order.append(key)
-        groups[key].append((idx, r))
-    return groups, order
+        buckets[key].append((idx, r))
+
+    groups: dict[str, list] = {}
+    gorder: list[str] = []
+    for key in order:
+        clusters: list[list] = []
+        for idx, r in buckets[key]:
+            placed = False
+            for cluster in clusters:
+                if not _recording_conflict(r, cluster[0][1]):
+                    cluster.append((idx, r))
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([(idx, r)])
+        for cluster in clusters:
+            ckey = f"{key}#{len(groups)}"
+            groups[ckey] = cluster
+            gorder.append(ckey)
+    return groups, gorder
 
 
 def _sort_group(items, manager):
