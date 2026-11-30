@@ -257,6 +257,13 @@ class ControlOverlay(QWidget):
         self.btn_speed.clicked.connect(self._on_speed)
         row2.addWidget(self.btn_speed)
 
+        # 清晰度（phase 2：仅在识别到多个真实档位时显示；同源 master 变体切换）
+        self.btn_quality = QPushButton("清晰度")
+        self.btn_quality.setToolTip("选择本片可用清晰度")
+        self.btn_quality.clicked.connect(window.request_quality)
+        self.btn_quality.hide()
+        row2.addWidget(self.btn_quality)
+
         # 字幕（S6 新增：弹 Assrt 字幕对话框——复用面板 _SubtitleDialog）
         self.btn_subtitle = QPushButton()
         self.btn_subtitle.setFixedSize(30, 30)
@@ -279,7 +286,7 @@ class ControlOverlay(QWidget):
         # （--wid 嵌入键盘在 Qt 侧；overlay 独立顶层点击不天然给容器焦点，
         # 不用 NOACTIVATE——S2 教训：NOACTIVATE 组合桌面不显示）
         self._restore_focus = self._make_restore_focus(window)
-        for w in (self.btn_toggle, self.btn_next, self.btn_speed,
+        for w in (self.btn_toggle, self.btn_next, self.btn_speed, self.btn_quality,
                   self.btn_mute, self.btn_subtitle, self.btn_fullscreen):
             w.clicked.connect(self._restore_focus)
         self.slider_pos.sliderReleased.connect(self._restore_focus)
@@ -671,6 +678,9 @@ class VideoPlayerWindow(QWidget):
             self._show_recover_label(blocked)
             return False
         self.prepare_playback()
+        # The controller starts the background clarity probe after the session
+        # transition; it does not block startup. The quality button appears
+        # only once several real tiers are reported.
         ok = self._movie.play(item, index=index)
         self.finish_playback(item, index, ok)
         return ok
@@ -1036,6 +1046,7 @@ class VideoPlayerWindow(QWidget):
                 self._on_stopped()
                 return
             self._poll_quality_notice()
+            self._poll_clarity()
             pos = self._movie.get_position()
             dur = self._movie.get_duration()
             it = self._movie.current_item() or {}
@@ -1235,6 +1246,57 @@ class VideoPlayerWindow(QWidget):
         enabled = getattr(self._movie, "source_quality_trial_enabled", lambda: False)() is True
         self._quality_slot.setVisible(enabled and (not self.switch_trial.enabled
                                      or self._playing))
+
+    def _poll_clarity(self):
+        """Refresh the quality button from the background clarity report.
+
+        The button appears only when several real tiers were found. A mismatch
+        between the chosen tier and the telemetry-measured resolution is shown
+        honestly; it is never relabelled as the selected tier.
+        """
+        movie = self._movie
+        item = self._current_item
+        button = self.overlay.btn_quality
+        if item is None:
+            button.hide()
+            return
+        report = movie.clarity_report(item, self._current_index)
+        if report is None or report.status != "ok" or report.is_single_quality:
+            button.hide()
+            return
+        option = (getattr(movie, "_clarity", None) or {}).get("option")
+        label = option.label if option is not None else None
+        verify = movie.verify_played_quality(option) if option is not None else None
+        if verify and verify.get("matched") is False and verify.get("actual"):
+            w, h = verify["actual"]
+            button.setText(f"清晰度 {label} · 实测 {w}×{h}" if label else f"实测 {w}×{h}")
+            button.setToolTip("所选档位与实际播放分辨率不一致，以实测为准")
+        else:
+            button.setText(f"清晰度 {label}" if label else "清晰度")
+            button.setToolTip("选择本片可用清晰度")
+        button.show()
+
+    def request_quality(self):
+        """Open the quality picker and load the chosen same-source rendition."""
+        movie = self._movie
+        item = self._current_item
+        if item is None:
+            return
+        report = movie.clarity_report(item, self._current_index)
+        if report is None:
+            return
+        from PySide6.QtWidgets import QDialog
+        from .movie_quality_dialog import MovieQualityDialog
+        current = (getattr(movie, "_clarity", None) or {}).get("option")
+        dlg = MovieQualityDialog(report, self,
+                                 current_label=current.label if current else None)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        option = dlg.selected_option()
+        if option is None or not option.uri:
+            return
+        movie.play(item, index=self._current_index,
+                   quality_uri=option.uri, quality_option=option)
 
     def _on_stopped(self):
         """停播（播完/停止/异常）：停轮询 + 隐藏 overlay/侧栏 + 通知面板。"""

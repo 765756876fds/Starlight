@@ -206,6 +206,11 @@ class MovieController:
         # Read-only playback telemetry collector (phase 1); lazily created on
         # session start. It never sends a player command or launches a second mpv.
         self._telemetry = None
+        # Phase 2: background clarity probe state. The worker is lazily created;
+        # results are kept per candidate key so a stale probe never covers a
+        # movie/line switch. No cross-source merging happens here.
+        self._clarity_worker = None
+        self._clarity = {"gen": 0, "report": None, "key": None, "option": None}
         self._subscribe()
         self._register_commands()
 
@@ -785,9 +790,12 @@ class MovieController:
             evidence.observe(source, receipt.media_tag, state == "started")
 
     @_serialized_media
-    def play(self, item, index=None, *, _ui_cancel=None):
+    def play(self, item, index=None, *, _ui_cancel=None,
+             quality_uri=None, quality_option=None):
         """播电影：启动视频 mpv 播指定集，确认实际起播后再暂停音乐。
         index=None → 取 first_url（现状不变）；index=N → 取第 N 集 URL。失败返回 False。
+        quality_uri/quality_option: phase-2 selected rendition from the same
+        master playlist; the rendition address replaces the default episode URL.
         内嵌：embed 开且有播放窗口注入 winId → mpv --wid 渲染进 Qt 容器；
         否则（embed 关 / 窗口未建）→ 独立 mpv 窗口（现状，安全回退）。"""
         if (not isinstance(item, dict) or getattr(self, "_media_voice_closed", False)
@@ -824,6 +832,10 @@ class MovieController:
         elif eps:
             idx = 0
             url = eps[0][1]
+        if quality_uri:
+            # Selected rendition from the same master playlist replaces the
+            # default episode URL. No transcoding is performed here.
+            url = quality_uri
         if not url:
             return self._play_feedback(item, index, "no_address", "该来源未提供播放地址，请选择其他候选。")
         self._play_intent_ns = time.perf_counter_ns()
@@ -873,6 +885,9 @@ class MovieController:
                         self.mpv.set_property("pause", False)
                     return False
             self._quality_transition(suspend=True)
+            # transition rebuilds the clarity state; re-attach the chosen tier
+            # so post-playback verification can compare it against measured dims.
+            self._clarity["option"] = quality_option
             requested_at = time.monotonic()
             resp = self.mpv.loadfile(url)
         except Exception as e:
@@ -924,6 +939,13 @@ class MovieController:
         self._start_playback_diagnostics(mode, item.get("_source"), media_url=str(url),
                                          requested_at=requested_at)
         self._play_feedback(item, idx, "accepted", media_url=url)  # loadfile accepted is not decoded playback.
+        # Background clarity probe after the session transition completed, so
+        # the transition's cancel cannot abort it. Non-blocking; a stale result
+        # is dropped by the candidate key / worker generation check.
+        try:
+            self.probe_clarity(item, idx)
+        except Exception:
+            pass
         return True
 
     def _discard_cancelled_ui_load(self, cancel):
@@ -1311,6 +1333,98 @@ class MovieController:
         except Exception:
             return None
 
+    # ---- phase 2: pre-play clarity identification & quality selection ----
+
+    def _resolve_play_url(self, item, index) -> str:
+        """Same address resolution as ``play()``; reused by the clarity probe."""
+        if not isinstance(item, dict):
+            return ""
+        url = item.get("first_url") or ""
+        eps = self.episodes(item)
+        if index is not None and 0 <= index < len(eps):
+            url = eps[index][1]
+        elif eps:
+            url = eps[0][1]
+        return url or ""
+
+    def _get_clarity_worker(self):
+        if self._clarity_worker is None:
+            from .clarity_worker import ClarityWorker
+            self._clarity_worker = ClarityWorker()
+        return self._clarity_worker
+
+    def probe_clarity(self, item, index):
+        """Probe available qualities for this movie/line in the background.
+
+        Does not block playback, does not switch line or transcode. Results are
+        stored under the candidate key; a probe that finishes after the user
+        switched movie/line is discarded by the worker generation check.
+        """
+        if not isinstance(item, dict):
+            return
+        url = self._resolve_play_url(item, index)
+        if not url:
+            return
+        key = self.playback_candidate_tag(item, index)
+        state = self._clarity
+        state["key"] = key
+        state["report"] = None
+        # The chosen tier (quality_option) is owned by play(); the probe must
+        # not clear it. cancel_clarity resets the whole state on switch/close.
+
+        def on_result(gen, report):
+            current = self._clarity
+            if current["key"] != key:
+                return  # stale movie/line: keep the newer request's state
+            current["gen"] = gen
+            current["report"] = report
+
+        try:
+            self._get_clarity_worker().request(url, on_result)
+        except Exception:
+            logger.warning("[MovieClarity] probe start failed")
+
+    def clarity_report(self, item, index):
+        """Latest clarity report for this candidate, or None if stale/absent."""
+        if not isinstance(item, dict):
+            return None
+        state = self._clarity
+        if state["key"] != self.playback_candidate_tag(item, index):
+            return None
+        return state["report"]
+
+    def cancel_clarity(self):
+        """Invalidate in-flight probes on movie/line switch or close."""
+        worker = getattr(self, "_clarity_worker", None)
+        if worker is not None:
+            try:
+                worker.cancel()
+            except Exception:
+                pass
+        self._clarity = {"gen": 0, "report": None, "key": None, "option": None}
+
+    def verify_played_quality(self, option) -> dict:
+        """Cross-check the actually rendered resolution against the chosen option.
+
+        Uses the phase-1 telemetry snapshot. A mismatch is reported honestly;
+        the chosen tier is never silently promoted to what actually played.
+        """
+        selected = option.label if option is not None else None
+        selected_dims = (option.width, option.height) if option is not None else (None, None)
+        snap = self.playback_telemetry()
+        if snap is None:
+            return {"matched": None, "actual": None, "selected": selected,
+                    "selected_dims": selected_dims, "note": "无监测数据"}
+        media = snap.get("media") or {}
+        width, height = media.get("video_width"), media.get("video_height")
+        actual = (width, height) if width and height else None
+        if actual is None:
+            return {"matched": None, "actual": None, "selected": selected,
+                    "selected_dims": selected_dims, "note": "实测分辨率不可读"}
+        matched = bool(option) and option.matches_dimensions(width, height)
+        return {"matched": matched, "actual": actual, "selected": selected,
+                "selected_dims": selected_dims}
+
     def _start_playback_diagnostics(self, mode, source=None, *, media_url=None,
                                     requested_at=None, _origin_hint=None):
         """Explicit opt-in observer; no UI-thread IPC and no player commands."""
@@ -1403,6 +1517,7 @@ class MovieController:
         self._switch_control_revision = getattr(self, "_switch_control_revision", 0) + 1
         if suspend:
             self._source_quality_context = None
+            self.cancel_clarity()
         monitor = getattr(self, "_playback_monitor", None)
         if monitor is not None:
             monitor.interrupt(suspend=suspend)
@@ -2146,6 +2261,7 @@ class MovieController:
         telemetry = getattr(self, "_telemetry", None)
         if telemetry is not None:
             telemetry.close()
+        self.cancel_clarity()
         worker = getattr(self, "_ownership_worker", None)
         if worker is not None and worker is not threading.current_thread() and worker.ident is not None:
             worker.join(.25)
