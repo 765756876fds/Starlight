@@ -1,0 +1,151 @@
+"""独立歌词源：AMLL TTML DB（逐字主候选）+ LRCLIB（逐行补充）。
+
+设计约束：
+- 复用 LyricDocument / WordCue；不伪造逐字时间轴，解析失败返回空文档；
+- 只做公开匿名 GET，免 key；遵从限流（429/503 本轮不重试，直接放弃该源）；
+- 结果须通过元数据匹配校验（标题/艺人相符），不借用异版本时间轴；
+- 进程内缓存减少重复请求：get 结果（id/filename 不可变）长缓存，fuzzy 检索短缓存；
+- 本模块不触碰 Qt/播放器，可在后台取词线程内同步调用。
+"""
+from collections import OrderedDict
+import logging
+import re
+
+import requests
+
+from ..lyrics import LyricDocument, parse_document, parse_ttml, lyric_score
+
+logger = logging.getLogger(__name__)
+
+_UA = "Starlight/1.0 (local music player; anonymous lyric lookup)"
+_TIMEOUT = (3, 8)
+_DOC_CACHE_LIMIT = 200
+_SEARCH_CACHE_LIMIT = 100
+
+_AMLL_BASE = "https://api.amll.dev"
+_LRCLIB_BASE = "https://lrclib.net"
+
+# 按源隔离文档缓存：避免不同源命中同一键而串用对方歌词。
+_amll_cache: "OrderedDict[str, LyricDocument]" = OrderedDict()
+_lrclib_cache: "OrderedDict[str, LyricDocument]" = OrderedDict()
+_search_cache: "OrderedDict[str, list]" = OrderedDict()
+
+
+def _norm(value) -> str:
+    return re.sub(r"\s+", "", str(value or "")).lower()
+
+
+def _meta_matches(title: str, artist: str, names: list, anames: list) -> bool:
+    """标题与艺人任一相符即通过；空目标字段不拦截。双向包含容错译名/后缀。"""
+    t, a = _norm(title), _norm(artist)
+    if t and not any(t in _norm(n) or _norm(n) in t for n in names):
+        return False
+    if a and not any(a in _norm(n) or _norm(n) in a for n in anames):
+        return False
+    return True
+
+
+def _http_json(url: str, params: dict | None = None) -> dict | None:
+    try:
+        resp = requests.get(url, params=params, headers={"User-Agent": _UA},
+                            timeout=_TIMEOUT)
+        if resp.status_code in (429, 503):
+            logger.info("lyric source rate-limited: %s", url)
+            return None
+        if resp.status_code != 200:
+            return None
+        return resp.json()
+    except (requests.RequestException, ValueError) as exc:
+        logger.debug("lyric source request failed: %s err=%r", url, exc)
+        return None
+
+
+def _cache_put(cache: "OrderedDict", key: str, value, limit: int) -> None:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > limit:
+            cache.popitem(last=False)
+
+
+def fetch_amll(title: str, artist: str, album: str, duration: float = 0.0) -> LyricDocument | None:
+    """AMLL TTML DB：检索 → 取 id 对应 TTML → 归一为 LyricDocument。"""
+    key = f"{_norm(title)}|{_norm(artist)}|{_norm(album)}"
+    if key in _amll_cache:
+        return _amll_cache[key]
+
+    search = _search_cache.get(key)
+    if search is None:
+        body = _http_json(f"{_AMLL_BASE}/v1/lyrics/search", {
+            "musicName": title, "artistName": artist, "albumName": album,
+            "page": 1, "pageSize": 5,
+        })
+        items = ((body or {}).get("data") or {}).get("items") or []
+        search = items
+        _cache_put(_search_cache, key, search, _SEARCH_CACHE_LIMIT)
+    if not search:
+        return None
+
+    item = search[0]
+    if not _meta_matches(title, artist, item.get("musicNames") or [],
+                         item.get("artistNames") or []):
+        return None
+
+    detail = _http_json(f"{_AMLL_BASE}/v1/lyrics/get", {"id": item.get("id")})
+    data = (detail or {}).get("data") or {}
+    ttml = data.get("lyrics")
+    if not ttml:
+        return None
+    doc = parse_ttml(ttml)
+    if lyric_score(doc) < 0:
+        return None
+    _cache_put(_amll_cache, key, doc, _DOC_CACHE_LIMIT)
+    return doc
+
+
+def fetch_lrclib(title: str, artist: str, album: str, duration: float = 0.0) -> LyricDocument | None:
+    """LRCLIB：行级 LRC（synced）优先，普通文本兜底。"""
+    key = f"{_norm(title)}|{_norm(artist)}|{_norm(album)}"
+    if key in _lrclib_cache:
+        return _lrclib_cache[key]
+
+    params = {"artist_name": artist, "track_name": title}
+    if album:
+        params["album_name"] = album
+    if duration and duration > 0:
+        params["duration"] = int(round(duration))
+    body = _http_json(f"{_LRCLIB_BASE}/api/get", params)
+    if not body:
+        return None
+    if not _meta_matches(title, artist, [body.get("track_name") or ""],
+                          [body.get("artist_name") or ""]):
+        return None
+    synced = body.get("syncedLyrics")
+    plain = body.get("plainLyrics")
+    doc = parse_document(synced) if synced else LyricDocument()
+    if lyric_score(doc) < 0 and plain:
+        doc = parse_document(plain)
+    if lyric_score(doc) < 0:
+        return None
+    _cache_put(_lrclib_cache, key, doc, _DOC_CACHE_LIMIT)
+    return doc
+
+
+def collect_external(title: str, artist: str, album: str = "",
+                     duration: float = 0.0) -> list[tuple[str, LyricDocument]]:
+    """返回 [(source, doc)]：AMLL 逐字优先，LRCLIB 逐行补充。失败源跳过。"""
+    out: list[tuple[str, LyricDocument]] = []
+    amll = fetch_amll(title, artist, album, duration)
+    if amll is not None:
+        out.append(("amll-ttml", amll))
+    lrclib = fetch_lrclib(title, artist, album, duration)
+    if lrclib is not None:
+        out.append(("lrclib", lrclib))
+    return out
+
+
+def pick_best(docs: list[LyricDocument]) -> LyricDocument | None:
+    """按 逐字 > 逐行 > 普通文本、同等级按覆盖度择优；空列表返回 None。"""
+    valid = [d for d in docs if lyric_score(d) >= 0]
+    if not valid:
+        return None
+    return max(valid, key=lyric_score)

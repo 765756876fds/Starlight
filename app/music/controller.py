@@ -192,6 +192,12 @@ class MusicController:
         # B 方案：换源取消令牌 + 抑制跳歌标记
         self._candidate_switch_token: int = 0
         self._candidate_switching: bool = False
+        # 起播观察期守卫：后台观察首选是否实际起播期间，抑制 idle 自动切歌；
+        # 快照与 _play_request_id / _candidate_generation / token / 意图 ns 对齐，
+        # 旧观察线程不得在新歌曲上触发回退或干扰新意图。
+        self._observe_token: int = 0
+        self._observe_active: bool = False
+        self._observe_guard: tuple | None = None
         # 在线解析器（manager 注入后创建，见 set_online_manager；纯网络解析，不碰 mpv/队列）
         self._resolver: OnlineResolver | None = None
         # 播放请求代际号（request_id 契约）：每次用户发出新的播放意图（本地/在线/切歌）
@@ -392,7 +398,7 @@ class MusicController:
                     # 播完 → 下轮轮询仍命中上升沿正常切歌。
                     wait(0.5)
                     continue
-                if now_idle and not self._last_idle:
+                if now_idle and not self._last_idle and not self._in_observe_window():
                     if wait(0.5) or not self._running:  # 等 mpv 稳定
                         break
                     logger.info("[Music] 检测到播放结束，自动切下一首")
@@ -1388,6 +1394,10 @@ class MusicController:
         """取消进行中的候选换源（用户操作优先）。"""
         self._candidate_switch_token += 1
         self._candidate_switching = False
+        # 同步作废在途起播观察：新意图接管后，旧观察线程不得回退/切歌。
+        self._observe_token += 1
+        self._observe_active = False
+        self._observe_guard = None
 
     def _publish_candidates(self, query: str, candidates: list) -> None:
         """P1 候选旁路：把候选推给 UI（事件只带展示 + 代际号）。
@@ -2526,20 +2536,35 @@ class MusicController:
             pool = list(self._active_candidates or ())
         return list(equivalent_versions(track, pool))
 
-    def _probe_started(self, valid, *, timeout=1.6):
-        """后台探测是否实际起播：已解码出音频流且进度为数值。
+    def _probe_started(self, valid, *, timeout=2.5):
+        """后台探测是否实际起播：当前流已解码出音频、进度为有限数值且出现前进。
 
-        不强制 URL 全等（在线流可能经重定向/切片）；只认 codec + time-pos。
-        valid 为存活回调，返回 False 即中止探测。
+        - 代次/意图由 valid() 绑定：代次变化、用户停止即中止，不读取上一首歌
+          残留属性；
+        - 先见到 codec 再要求 time-pos 为有限数值（排除 NaN/Inf）；窗口内进度
+          前进即确认；流已持续存在一小段且位置为正值时，容忍网络流位置短暂停滞；
+        - 慢首包允许 codec 晚出现，不因固定短窗口误杀正常起播；
+        - 不强制 URL 全等（在线流可能经重定向/切片）。
         """
         read = self.mpv.get_property
         deadline = time.monotonic() + timeout
+        baseline = None
+        codec_seen_at = None
         while valid() and time.monotonic() < deadline:
             track = read("current-tracks/audio", timeout=.12)
             pos = read("time-pos", timeout=.12)
-            if (isinstance(track, dict) and track.get("codec")
-                    and isinstance(pos, (int, float))):
-                return valid()
+            finite = (isinstance(pos, (int, float))
+                      and pos == pos and pos not in (float("inf"), float("-inf")))
+            has_codec = isinstance(track, dict) and bool(track.get("codec"))
+            if has_codec and finite:
+                if baseline is None:
+                    baseline = pos
+                    codec_seen_at = time.monotonic()
+                elif pos - baseline >= 0.03:
+                    return valid()
+                elif (pos > 0 and codec_seen_at is not None
+                      and time.monotonic() - codec_seen_at >= 0.6):
+                    return valid()
             time.sleep(.04)
         return False
 
@@ -2585,7 +2610,7 @@ class MusicController:
                         continue
                     if not alive():
                         return
-                    if self._probe_started(alive, timeout=1.6):
+                    if self._probe_started(alive, timeout=1.8):
                         logger.info("[Music] 自动回退起播成功: %s",
                                     getattr(cand, "title", ""))
                         return
@@ -2609,28 +2634,71 @@ class MusicController:
         threading.Thread(target=_run, daemon=True,
                          name="online-start-failover").start()
 
+    def _in_observe_window(self) -> bool:
+        """观察期仍绑定当前最新播放意图时，抑制 idle 自动切歌。
+
+        快照任一维与当前不符（切歌/停止/新候选/新意图）即视为观察期已结束，
+        旧观察不得再拦截自动续播。
+        """
+        if not getattr(self, "_observe_active", False):
+            return False
+        guard = getattr(self, "_observe_guard", None)
+        if guard is None:
+            return False
+        req, gen, token, ns = guard
+        return (self._play_request_id == req
+                and self._candidate_generation == gen
+                and self._candidate_switch_token == token
+                and self._play_intent_ns == ns
+                and not self._user_stopped)
+
     def _observe_online_start(self, primary, alternatives, intent_ns, *,
-                              queue_context=None, expected_request=None):
+                              queue_context=None, expected_request=None,
+                              req_id=None):
         """后台短窗口观察首选是否实际起播；未起播则触发同录音备选回退。
 
         前台播放路径不被阻塞：观察在 daemon 线程完成；首选正常起播时线程静默退出，
-        不增加前台等待。
+        不增加前台等待。存活判定绑定原播放意图代次、候选代次、取消令牌与意图 ns，
+        旧观察线程在新歌曲上立即失效，不干扰新意图。
         """
         if not self._online_alternatives(primary, alternatives):
             return
 
+        with self._lock:
+            if req_id is None:
+                req_id = self._play_request_id
+            self._observe_token += 1
+            my_observe = self._observe_token
+            self._observe_active = True
+            guard = (req_id, self._candidate_generation,
+                     self._candidate_switch_token, self._play_intent_ns)
+            self._observe_guard = guard
+
         def _alive():
-            return not self._user_stopped
+            req, gen, token, ns = guard
+            return (my_observe == self._observe_token
+                    and self._play_request_id == req
+                    and self._candidate_generation == gen
+                    and self._candidate_switch_token == token
+                    and self._play_intent_ns == ns
+                    and not self._user_stopped)
 
         def _run():
-            time.sleep(0.5)  # 给首包一点缓冲，避免慢首包被误判
-            if not _alive() or not self._movie_permits_request(intent_ns):
-                return
-            if self._probe_started(_alive, timeout=1.4):
-                return  # 首选已实际起播
-            self._spawn_online_failover(primary, alternatives, intent_ns,
-                                        queue_context=queue_context,
-                                        expected_request=expected_request)
+            try:
+                time.sleep(0.5)  # 给首包一点缓冲，兼容慢首包
+                if not _alive() or not self._movie_permits_request(intent_ns):
+                    return
+                if self._probe_started(_alive, timeout=3.0):
+                    return  # 首选已实际起播
+                if _alive() and self._movie_permits_request(intent_ns):
+                    self._spawn_online_failover(primary, alternatives, intent_ns,
+                                                queue_context=queue_context,
+                                                expected_request=expected_request)
+            finally:
+                # 仅当仍是本次观察才复位守卫；新意图已递增 observe_token，不动其标志
+                if my_observe == self._observe_token:
+                    self._observe_active = False
+                    self._observe_guard = None
 
         threading.Thread(target=_run, daemon=True,
                          name="online-start-observe").start()
@@ -2809,7 +2877,8 @@ class MusicController:
                     self._observe_online_start(
                         track, _alternatives, intent_ns,
                         queue_context=_queue_context,
-                        expected_request=_expected_request)
+                        expected_request=_expected_request,
+                        req_id=req_id)
         except Exception as e:
             logger.info(f"[Music] mpv loadfile fail: {e}")
             return False
@@ -3701,7 +3770,8 @@ class MusicController:
 
     def _on_idle_change(self, value: Any):
         """mpv 空闲状态变化"""
-        if value and self._running and not self._user_stopped:
+        if (value and self._running and not self._user_stopped
+                and not self._in_observe_window()):
             # 播放结束，自动下一首
             # 延迟一点，确保 eof 事件处理完
             threading.Timer(0.5, self._auto_next).start()
@@ -3724,6 +3794,9 @@ class MusicController:
         with self._origin_ctx("auto"):
             if self._candidate_switching:
                 logger.info("[Music] 换源中，跳过自动切歌")
+                return
+            if self._in_observe_window():
+                logger.info("[Music] 起播观察期，跳过自动切歌")
                 return
             if not self._running:
                 return

@@ -2,6 +2,8 @@
 from dataclasses import dataclass, field
 import os
 import re
+from xml.etree import ElementTree as ET
+from xml.etree.ElementTree import ParseError
 
 _TIME = r"(\d{1,2}):(\d{1,2})(?:[.:](\d{1,3}))?"
 _TIMESTAMP_RE = re.compile(r"\[" + _TIME + r"\]")
@@ -174,3 +176,110 @@ def _read_text_tolerant(path: str) -> str:
     except (UnicodeDecodeError, OSError):
         with open(path, "r", encoding="gbk", errors="replace") as f:
             return f.read()
+
+
+# ---- TTML（AMLL 逐字歌词）解析 ----
+
+_TRANSLATION_MARKS = ("translation", "romanization", "transliteration", "translate")
+
+
+def _ttml_time(value) -> float | None:
+    """解析 TTML 时间戳：HH:MM:SS.mmm / MM:SS.mmm / SS.mmm。非法返回 None。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    parts = text.split(":")
+    try:
+        if len(parts) == 3:
+            hours, minutes, rest = parts
+            return int(hours) * 3600 + int(minutes) * 60 + float(rest)
+        if len(parts) == 2:
+            minutes, rest = parts
+            return int(minutes) * 60 + float(rest)
+        return float(parts[0])
+    except (ValueError, TypeError):
+        return None
+
+
+def _local_tag(tag: str) -> str:
+    return tag.split("}", 1)[-1]
+
+
+def parse_ttml(text: str | None) -> LyricDocument:
+    """把 AMLL TTML 归一到 LyricDocument：p 为行，直接 span 为逐字 cue。
+
+    - 时间轴取自 span begin/end；无 begin 的字并入行文本但不造字级时间轴；
+    - 翻译/音译/对唱注释类 span（class 标明）不并入正文；
+    - XML 解析失败返回空文档，绝不伪造时间轴。
+    """
+    doc = LyricDocument()
+    if not text:
+        return doc
+    try:
+        root = ET.fromstring(text)
+    except ParseError:
+        return doc
+
+    lines: list[tuple[float, str]] = []
+    words: dict[int, tuple[WordCue, ...]] = {}
+    for paragraph in root.iter():
+        if _local_tag(paragraph.tag) != "p":
+            continue
+        p_begin = _ttml_time(paragraph.get("begin"))
+        if p_begin is None:
+            continue
+        spans: list[WordCue] = []
+        line_text = ""
+        cursor = 0
+        for span in paragraph:
+            if _local_tag(span.tag) != "span":
+                continue
+            cls = (span.get("class") or "").lower()
+            if any(mark in cls for mark in _TRANSLATION_MARKS):
+                continue
+            onset = _ttml_time(span.get("begin"))
+            offset = _ttml_time(span.get("end"))
+            chunk = "".join(span.itertext()) or ""
+            if not chunk:
+                continue
+            first, last = cursor, cursor + len(chunk)
+            line_text += chunk
+            if onset is not None:
+                spans.append(WordCue(first, last, max(0., onset),
+                                     max(0., offset) if offset is not None else None))
+            cursor = last
+        if not line_text.strip():
+            continue
+        row = len(lines)
+        lines.append((max(0., p_begin), line_text))
+        if spans:
+            words[row] = tuple(spans)
+    lines.sort(key=lambda row: row[0])
+    return LyricDocument(lines, words, [])
+
+
+# ---- 歌词分级与择优 ----
+
+def lyric_grade(doc: LyricDocument) -> int:
+    """等级：2=逐字（含字级 cue），1=逐行（带时间轴），0=普通文本，-1=空。"""
+    if doc.words:
+        return 2
+    if doc.lines:
+        return 1
+    if doc.plain:
+        return 0
+    return -1
+
+
+def lyric_score(doc: LyricDocument) -> float:
+    """同等级内比较的覆盖评分：等级权重最高，其次字级覆盖行数与字级字符数。"""
+    grade = lyric_grade(doc)
+    if grade < 0:
+        return -1.
+    cue_rows = len(doc.words)
+    total_rows = max(1, len(doc.lines))
+    cue_chars = sum(w.last - w.first
+                    for spans in doc.words.values() for w in spans)
+    return grade * 1000 + (cue_rows / total_rows) * 100 + cue_chars

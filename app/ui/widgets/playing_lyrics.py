@@ -190,6 +190,8 @@ class PlayingLyrics(QWidget):
         for key, action in self.effect_actions.items():
             action.setChecked(key == self.stage.effect)
         active = self.effect_actions[self.stage.effect].text()
+        # 按钮文本直接显示当前选中特效名，不仅依靠悬停提示。
+        self.effect_button.setText(active)
         self.effect_button.setToolTip(active)
         self.effect_button.setAccessibleDescription(active)
 

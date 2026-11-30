@@ -30,7 +30,9 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from ...core.event_bus import EventType
-from ...music.lyrics import LyricDocument, find_local_lrc, load_lyric_document, parse_document
+from ...music.lyrics import (
+    LyricDocument, find_local_lrc, load_lyric_document, lyric_grade, parse_document,
+)
 from ..settings_store import load_lyrics_prefs, save_lyrics_prefs
 
 _W = 640          # 窗口宽
@@ -351,18 +353,46 @@ class LyricsWindow(QWidget):
         return []
 
     def _fetch_lyric_worker(self, snapshot: dict, seq: int) -> None:
-        """后台线程：在线歌词获取（网络）+ 解析。不触碰任何 Qt 对象。
-        网络异常 → 空歌词（占位），本请求线程结束，不影响后续请求。"""
+        """后台线程：第一轮先取现有 MusicFree/LX 插件词并尽快应用，不阻塞起播。
+
+        首轮插件词若非逐字，再起第二个后台线程补充 AMLL 逐字 / LRCLIB 逐行
+        独立源；允许在已有逐行歌词时后台寻找更准确的逐字版本。补充结果经
+        代次/切歌校验后才替换，迟到结果不覆盖新歌。网络异常 → 空歌词占位。
+        """
+        doc_plugin: LyricDocument | None = None
         try:
             raw = self._fetch_online_lyric(snapshot)
-            lines = parse_document(raw) if raw else []
+            doc_plugin = parse_document(raw) if raw else None
         except Exception:
-            lines = []
-        # 窗口已关闭 → 丢弃迟到结果，绝不 emit 到已销毁的 QObject
+            doc_plugin = None
+        self._deliver_lyric(seq, snapshot, doc_plugin)
+        if doc_plugin is None or lyric_grade(doc_plugin) < 2:
+            threading.Thread(
+                target=self._enrich_external, args=(snapshot, seq),
+                daemon=True, name="lyrics-enrich",
+            ).start()
+
+    def _enrich_external(self, snapshot: dict, seq: int) -> None:
+        """第二轮后台线程：独立源逐字/逐行补充；失败静默，不影响首轮结果。"""
+        best: LyricDocument | None = None
+        try:
+            from ...music.online.lyric_sources import collect_external, pick_best
+            external = [doc for _, doc in collect_external(
+                snapshot.get("title", ""), snapshot.get("artist", ""),
+                snapshot.get("album", ""), 0.0)]
+            best = pick_best(external)
+        except Exception:
+            best = None
+        if best is not None:
+            self._deliver_lyric(seq, snapshot, best)
+
+    def _deliver_lyric(self, seq: int, snapshot: dict,
+                       doc: LyricDocument | None) -> None:
+        """代次/关闭校验后投递歌词到窗口线程；窗口关闭则丢弃迟到结果。"""
         if self._closed:
             return
         try:
-            self._lyric_fetched.emit(seq, snapshot, lines)
+            self._lyric_fetched.emit(seq, snapshot, doc if doc is not None else [])
         except RuntimeError:
             pass  # QWidget can be destroyed between the close check and emit.
 

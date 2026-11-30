@@ -204,3 +204,59 @@ class TestFailoverScenarios:
         alts = ctrl._online_alternatives(primary, ())
         # 伴奏/伴奏版本被 same_recording 守卫排除
         assert cover not in alts
+
+    def test_observe_invalidated_by_new_intent(self, tmp_path):
+        """观察在途时用户切歌（取消令牌递增/守卫清除）→ 旧观察失效，不触发回退。"""
+        fake = FakeMpv(codec=None)
+        ctrl = _make_ctrl(tmp_path, fake)
+        primary = _track(tid="p1")
+        alt = _track(source="alt", tid="a1")
+        ctrl._active_candidates = [primary, alt]
+
+        ctrl._observe_online_start(primary, (), time.perf_counter_ns())
+        time.sleep(0.1)
+        # 模拟用户切歌：取消在途换源并作废观察
+        ctrl._cancel_candidate_switch()
+        time.sleep(0.3)
+
+        # 未触发后台回退（无任何 loadfile），观察守卫已复位
+        assert [c for c in fake.calls if c[0] == "loadfile"] == []
+        assert ctrl._observe_active is False
+        assert ctrl._observe_guard is None
+
+    def test_observe_window_matches_current_intent(self, tmp_path):
+        """观察期守卫仅在快照与当前意图一致时拦截自动切歌；代次变更后放行。"""
+        fake = FakeMpv(codec="mp3")
+        ctrl = _make_ctrl(tmp_path, fake)
+        primary = _track(tid="p1")
+        alt = _track(source="alt", tid="a1")
+        ctrl._active_candidates = [primary, alt]
+
+        ctrl._observe_online_start(primary, (), time.perf_counter_ns())
+        try:
+            assert ctrl._in_observe_window() is True
+            # 新播放意图递增代次 → 守卫不再匹配
+            ctrl._cancel_candidate_switch()
+            assert ctrl._in_observe_window() is False
+        finally:
+            ctrl._cancel_candidate_switch()
+
+    def test_probe_success_needs_codec_and_finite_pos(self, tmp_path):
+        """probe：无 codec 判未起播；codec 出现且进度有限/前进判起播。"""
+        fake = FakeMpv(codec=None)
+        ctrl = _make_ctrl(tmp_path, fake)
+        # 无 codec → 探测失败
+        assert ctrl._probe_started(lambda: True, timeout=0.3) is False
+
+        fake._codec = "mp3"
+        fake._pos = 0.0
+        orig_get = FakeMpv.get_property
+
+        def pos_growing(name, timeout=2.0):
+            if name == "time-pos":
+                fake._pos += 0.2
+                return fake._pos
+            return orig_get(fake, name, timeout)
+
+        fake.get_property = pos_growing
+        assert ctrl._probe_started(lambda: True, timeout=1.0) is True
