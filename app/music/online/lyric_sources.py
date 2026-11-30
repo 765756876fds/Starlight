@@ -24,10 +24,12 @@ _SEARCH_CACHE_LIMIT = 100
 
 _AMLL_BASE = "https://api.amll.dev"
 _LRCLIB_BASE = "https://lrclib.net"
+_LRCAPI_BASE = "https://api.lrc.cx"
 
 # 按源隔离文档缓存：避免不同源命中同一键而串用对方歌词。
 _amll_cache: "OrderedDict[str, LyricDocument]" = OrderedDict()
 _lrclib_cache: "OrderedDict[str, LyricDocument]" = OrderedDict()
+_lrcapi_cache: "OrderedDict[str, LyricDocument]" = OrderedDict()
 _search_cache: "OrderedDict[str, list]" = OrderedDict()
 
 
@@ -63,6 +65,22 @@ def _http_json(url: str, params: dict | None = None) -> dict | None:
         if resp.status_code != 200:
             return None
         return resp.json()
+    except (requests.RequestException, ValueError) as exc:
+        logger.debug("lyric source request failed: %s err=%r", url, exc)
+        return None
+
+
+def _http_text(url: str, params: dict | None = None) -> str | None:
+    """取 text/plain 歌词正文（LrcApi 直接回 LRC 文本，非 JSON）。"""
+    try:
+        resp = requests.get(url, params=params, headers={"User-Agent": _UA},
+                            timeout=_TIMEOUT)
+        if resp.status_code in (429, 503):
+            logger.info("lyric source rate-limited: %s", url)
+            return None
+        if resp.status_code != 200:
+            return None
+        return resp.text
     except (requests.RequestException, ValueError) as exc:
         logger.debug("lyric source request failed: %s err=%r", url, exc)
         return None
@@ -140,9 +158,31 @@ def fetch_lrclib(title: str, artist: str, album: str, duration: float = 0.0) -> 
     return doc
 
 
+def fetch_lrcapi(title: str, artist: str, album: str = "",
+                 duration: float = 0.0) -> LyricDocument | None:
+    """LrcApi：行级 LRC 补充源（text/plain 正文，免 key GET）。
+
+    约束：该端点不回传曲名/艺人/时长，无法做回传字段双向包含与时长校验；
+    按 title+artist 检索取回，作为 LRCLIB 之外的行级补充。上层分级择优保证
+    不覆盖现有更优匹配版本，异版本风险由现有「外部词不降级」规则兜底。
+    """
+    key = f"{_norm(title)}|{_norm(artist)}|{_norm(album)}|{round(duration)}"
+    if key in _lrcapi_cache:
+        return _lrcapi_cache[key]
+
+    text = _http_text(f"{_LRCAPI_BASE}/lyrics", {"title": title, "artist": artist})
+    if not text or not text.strip():
+        return None
+    doc = parse_document(text)
+    if lyric_score(doc) < 0:
+        return None
+    _cache_put(_lrcapi_cache, key, doc, _DOC_CACHE_LIMIT)
+    return doc
+
+
 def collect_external(title: str, artist: str, album: str = "",
                      duration: float = 0.0) -> list[tuple[str, LyricDocument]]:
-    """返回 [(source, doc)]：AMLL 逐字优先，LRCLIB 逐行补充。失败源跳过。"""
+    """返回 [(source, doc)]：AMLL 逐字优先，LRCLIB 行级，LrcApi 行级补充。失败源跳过。"""
     out: list[tuple[str, LyricDocument]] = []
     amll = fetch_amll(title, artist, album, duration)
     if amll is not None:
@@ -150,6 +190,9 @@ def collect_external(title: str, artist: str, album: str = "",
     lrclib = fetch_lrclib(title, artist, album, duration)
     if lrclib is not None:
         out.append(("lrclib", lrclib))
+    lrcapi = fetch_lrcapi(title, artist, album, duration)
+    if lrcapi is not None:
+        out.append(("lrcapi", lrcapi))
     return out
 
 

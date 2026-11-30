@@ -16,6 +16,7 @@ pytestmark = pytest.mark.unit
 def _clear_lyric_cache():
     lyric_sources._amll_cache.clear()
     lyric_sources._lrclib_cache.clear()
+    lyric_sources._lrcapi_cache.clear()
     lyric_sources._search_cache.clear()
     yield
 
@@ -131,3 +132,28 @@ def test_fetch_lrclib_mismatch_returns_none():
     with patch.object(lyric_sources.requests, "get",
                       return_value=_mock_response(body)):
         assert lyric_sources.fetch_lrclib("晴天", "周杰伦", "") is None
+
+
+def _text_response(text, status=200):
+    resp = MagicMock()
+    resp.status_code = status
+    resp.text = text
+    return resp
+
+
+def test_fetch_lrcapi_parses_line_lrc():
+    body = "[Verse]\n[00:36.934]風到這裡就是黏\n[00:40.501]黏住過客的思念"
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        return _text_response(body)
+
+    with patch.object(lyric_sources.requests, "get", side_effect=fake_get):
+        doc = lyric_sources.fetch_lrcapi("江南", "林俊杰", "")
+    assert doc is not None
+    assert doc.lines == [(36.934, "風到這裡就是黏"), (40.501, "黏住過客的思念")]
+
+
+def test_fetch_lrcapi_empty_returns_none():
+    with patch.object(lyric_sources.requests, "get",
+                      return_value=_text_response("   ")):
+        assert lyric_sources.fetch_lrcapi("晴天", "周杰伦", "") is None
