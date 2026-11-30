@@ -551,6 +551,90 @@ def test_snapshot_never_stores_sensitive_url_or_token():
         monitor._thread.join(1)
 
 
+# ---- phase-1 closure: ownership atomicity, pipe ownership, generation ------
+
+def test_event_pipe_is_reowned_when_session_replaces():
+    # The event pipe belongs to one session job. A replaced session's handle is
+    # closed and reopened for the new job; the same job reuses the existing one.
+    monitor = TelemetryMonitor(reader=fixed_reader(), interval=.01)
+    job_a = object()
+    job_b = object()
+    handles = []
+
+    def fake_open(_path, _mode, buffering=0):
+        handle = Mock()
+        handles.append(handle)
+        return handle
+
+    with patch("builtins.open", fake_open):
+        monitor._ensure_event_pipe("pipe-a", job_a)
+        assert monitor._event_pipe_job is job_a
+        assert len(handles) == 1
+
+        monitor._ensure_event_pipe("pipe-b", job_b)
+        # Old handle closed, a fresh handle opened for the new job.
+        handles[0].close.assert_called_once()
+        assert len(handles) == 2
+        assert monitor._event_pipe_job is job_b
+
+        monitor._ensure_event_pipe("pipe-b", job_b)
+        # Same job: handle reused, no reopen.
+        assert len(handles) == 2
+    monitor._close_event_pipe()
+    assert monitor._event_pipe_job is None
+
+
+def test_old_job_exception_does_not_wipe_new_session():
+    # If the old job's collector raises after a new session replaced it, the
+    # except path must not close the new session's pipe or clear its snapshot.
+    published = []
+
+    def reader(pipe):
+        if pipe == "old":
+            # Swap to the new session, then fail on the old job's behalf.
+            monitor.start("new", 2, lambda: True,
+                          on_snapshot=lambda s: published.append(s["generation"]))
+            raise RuntimeError("old job boom")
+        return props(**{"time-pos": 9.0, "core-idle": False})
+
+    monitor = TelemetryMonitor(reader=reader, interval=.01)
+    monitor.start("old", 1, lambda: True,
+                  on_snapshot=lambda s: published.append(s["generation"]))
+    try:
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline and monitor.snapshot()["generation"] != 2:
+            time.sleep(.01)
+        snap = monitor.snapshot()
+        assert snap["generation"] == 2
+        assert snap["available"] is True
+        assert snap["position"]["time_pos"] == 9.0
+        # The new session was not torn down by the old job's exception.
+        assert monitor._thread.is_alive()
+        # Callback frames carry a generation the consumer can match against its
+        # own recorded generation; no old-generation frame leaks after swap.
+        assert published and 1 not in published
+    finally:
+        monitor.close()
+        monitor._thread.join(1)
+    assert not monitor._thread.is_alive()
+
+
+def test_publish_and_ownership_check_are_one_critical_section():
+    # After close during a collect cycle the final snapshot must be the idle
+    # frame: the ownership check and the snapshot write share the condition
+    # lock, so a closed/replaced job cannot republish an old healthy frame.
+    monitor = TelemetryMonitor(reader=fixed_reader(
+        **{"time-pos": 3.0, "core-idle": False}), interval=.01)
+    monitor.start("pipe", 1, lambda: True)
+    wait_snapshot(monitor)
+    monitor.close()
+    monitor._thread.join(1)
+    snap = monitor.snapshot()
+    assert snap["available"] is False
+    assert snap["state"] == "unknown"
+    assert snap["generation"] is None
+
+
 # ---- controller wiring -----------------------------------------------------
 
 def make_controller():

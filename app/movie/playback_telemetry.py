@@ -232,9 +232,12 @@ class TelemetryMonitor:
         self._job = None
         self._closed = False
         self._thread = None
-        self._lock = threading.Lock()
+        # The condition lock guards both the job ownership record and the
+        # published snapshot, so an ownership check and its snapshot write are
+        # atomic. There is no separate snapshot lock.
         self._snapshot: dict[str, Any] = self._idle_snapshot()
         self._event_pipe = None
+        self._event_pipe_job = None
         self._event_buffer = b""
         self._event_source = UNKNOWN
         # Session evidence, reset per generation.
@@ -259,8 +262,7 @@ class TelemetryMonitor:
             self._reset_session()
             # A fresh session must not expose the previous movie's healthy frame
             # before its first valid sample arrives.
-            with self._lock:
-                self._snapshot = self._idle_snapshot()
+            self._snapshot = self._idle_snapshot()
             if self._thread is None:
                 self._thread = threading.Thread(
                     target=self._run, name="movie-telemetry", daemon=True)
@@ -272,28 +274,26 @@ class TelemetryMonitor:
         with self._condition:
             if suspend:
                 self._job = None
+                self._snapshot = self._idle_snapshot()
                 self._condition.notify_all()
         if suspend:
             # Suspend releases the old session: drop its healthy frame and close
             # its event pipe so a later read cannot report stale movie state.
             self._close_event_pipe()
-            with self._lock:
-                self._snapshot = self._idle_snapshot()
 
     def close(self):
         with self._condition:
             self._closed = True
             self._job = None
+            # Drop the last healthy frame: after close the snapshot must report
+            # an unavailable idle session, not a stale playing/healthy record.
+            self._snapshot = self._idle_snapshot()
             self._condition.notify_all()
         self._close_event_pipe()
-        # Drop the last healthy frame: after close the snapshot must report an
-        # unavailable idle session, not a stale playing/healthy record.
-        with self._lock:
-            self._snapshot = self._idle_snapshot()
 
     def snapshot(self) -> dict[str, Any]:
         """Non-blocking snapshot for the controller / diagnostics to read."""
-        with self._lock:
+        with self._condition:
             return dict(self._snapshot)
 
     # ---- internals ----------------------------------------------------------
@@ -338,11 +338,16 @@ class TelemetryMonitor:
             except OSError:
                 pass
         self._event_pipe = None
+        self._event_pipe_job = None
         self._event_buffer = b""
 
-    def _ensure_event_pipe(self, pipe: str):
-        if self._event_pipe is not None:
+    def _ensure_event_pipe(self, pipe: str, job):
+        # The event pipe is owned by one session job. A pipe left over from a
+        # replaced/suspended session is closed before opening the new one, so
+        # old and new sessions never share a handle.
+        if self._event_pipe is not None and self._event_pipe_job is job:
             return
+        self._close_event_pipe()
         if os.name != "nt":
             self._event_source = "unsupported"
             return
@@ -352,6 +357,7 @@ class TelemetryMonitor:
                 json.dumps({"command": ["enable_event", event]}).encode() + b"\n"
                 for event in self.EVENTS)
             self._event_pipe.write(enable)
+            self._event_pipe_job = job
             self._event_source = "ipc"
         except OSError:
             self._close_event_pipe()
@@ -527,8 +533,7 @@ class TelemetryMonitor:
                 if job is not self._job:
                     job = self._job
                     self._reset_session()
-                    with self._lock:
-                        self._snapshot = self._idle_snapshot()
+                    self._snapshot = self._idle_snapshot()
             pipe, generation, current, tag, advertised, on_snapshot = job
             try:
                 with self._condition:
@@ -539,43 +544,40 @@ class TelemetryMonitor:
                     alive = current()
                 if not alive:
                     # Process exited / session ended: mark the snapshot unavailable
-                    # rather than keeping a stale healthy frame.
-                    with self._lock:
-                        self._snapshot = self._idle_snapshot()
+                    # rather than keeping a stale healthy frame. Close the pipe
+                    # only when this job still owns it; a replacement session's
+                    # handle must not be torn down here.
                     with self._condition:
-                        if self._job is job:
+                        mine = self._job is job
+                        if mine:
                             self._job = None
+                        self._snapshot = self._idle_snapshot()
+                    if mine:
+                        self._close_event_pipe()
                     continue
                 now = time.monotonic()
-                self._ensure_event_pipe(pipe)
+                self._ensure_event_pipe(pipe, job)
                 self._drain_events(now)
                 props = self._reader(pipe)
-                with self._condition:
-                    if self._closed:
-                        return
-                    if self._job is not job:
-                        continue
                 snapshot = self._build_snapshot(props, now, job)
-                # Re-check ownership after the (possibly blocking) reader and
-                # snapshot construction: a session switch may have happened in
-                # between, so a stale old-generation snapshot must neither be
-                # published nor handed to a callback. Also re-run the external
-                # liveness callback: generation / index / mpv process must still
-                # match this job.
+                # Ownership + liveness check and the snapshot publish are one
+                # atomic critical section: after it passes, no start/interrupt/
+                # close can slip in between the check and the write. The build
+                # above already ran outside the lock; the lock below only guards
+                # the final re-check and the publish.
                 with self._condition:
                     if self._closed or self._job is not job:
                         continue
-                    still_alive = current()
-                if not still_alive:
-                    self._close_event_pipe()
-                    with self._lock:
-                        self._snapshot = self._idle_snapshot()
-                    with self._condition:
+                    if not current():
                         if self._job is job:
                             self._job = None
-                    continue
-                with self._lock:
+                        self._snapshot = self._idle_snapshot()
+                        continue
                     self._snapshot = snapshot
+                # A callback consumer can reject a stale frame by comparing the
+                # snapshot's "generation" with the generation it recorded when
+                # it subscribed; a mismatch means the snapshot belongs to an
+                # earlier session.
                 if on_snapshot is not None:
                     try:
                         with self._condition:
@@ -601,11 +603,13 @@ class TelemetryMonitor:
                     self._condition.wait(self._interval)
             except Exception:
                 # Any collector failure is isolated; never propagate to the player.
-                # Drop the stale healthy frame and the broken event pipe rather
-                # than leaving an available/playing snapshot exposed.
+                # Only tear down this job's pipe/snapshot when it still owns the
+                # session: if the job was replaced in the meantime, wiping the
+                # pipe or snapshot here would damage the new session's state.
                 with self._condition:
-                    if self._job is job:
+                    mine = self._job is job
+                    if mine:
                         self._job = None
-                self._close_event_pipe()
-                with self._lock:
-                    self._snapshot = self._idle_snapshot()
+                        self._snapshot = self._idle_snapshot()
+                if mine:
+                    self._close_event_pipe()
